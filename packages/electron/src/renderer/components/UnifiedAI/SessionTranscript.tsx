@@ -30,6 +30,7 @@ import type { ToolCallDiffLoadResult } from '@nimbalyst/runtime/ai/server/transc
 import { AgentTranscriptPanel } from '@nimbalyst/runtime/ui/AgentTranscript/components/AgentTranscriptPanel';
 import { McpAppToolCardContext } from '@nimbalyst/runtime/ui/AgentTranscript/contributions/McpAppToolCardContext';
 import { McpAppCard } from '../McpApps/McpAppCard';
+import { TranscriptDictationProvider } from './TranscriptDictationProvider';
 import type { TranscriptFileLocation } from '@nimbalyst/runtime/ui/AgentTranscript/components/MarkdownRenderer';
 import { ClaudeCliTerminalStrip } from './ClaudeCliTerminalStrip';
 import { ClaudeCliNotInstalledNotice } from './ClaudeCliNotInstalledNotice';
@@ -2782,6 +2783,7 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
           }}
         >
           <McpAppToolCardContext.Provider value={isArchived ? archivedMcpApps : activeMcpApps}>
+          <TranscriptDictationProvider>
           <AgentTranscriptPanel
             ref={transcriptPanelRef}
             sessionId={sessionId}
@@ -2837,6 +2839,7 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
             phaseColumns={SESSION_PHASE_COLUMNS}
             onSetPhase={handleSetPhase}
           />
+          </TranscriptDictationProvider>
           </McpAppToolCardContext.Provider>
         </div>
       )}
