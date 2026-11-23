@@ -117,6 +117,8 @@ class GeminiUsageServiceImpl {
       this.isSleeping = false;
       this.startPolling();
       await this.refresh();
+    } else if (!this.cachedUsage || this.cachedUsage.notStarted) {
+      await this.refresh();
     }
   }
 
@@ -201,6 +203,8 @@ class GeminiUsageServiceImpl {
     const server = AntigravityServerManager.shared();
     // Read from this endpoint explicitly: without one, the meter goes through
     // ensureRunning(), which spawns a server if the hub has since gone away.
+    // The endpoint is either the one `agy acp` registered for its embedded
+    // language server, or an already-running Antigravity hub.
     const endpoint = server.currentEndpoint()
       ?? await server.findRunningEndpoint().catch(() => null);
     if (!endpoint) {
