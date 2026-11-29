@@ -139,7 +139,7 @@ describe('agy acp log port parsing and external endpoint usage polling', () => {
 
     manager.registerExternalEndpoint({ httpsPort: 61302, csrf: '' });
     const ep = manager.currentEndpoint();
-    expect(ep).toEqual({ httpsPort: 61302, csrf: '', owned: false });
+    expect(ep).toEqual({ httpsPort: 61302, csrf: '', owned: false, source: 'agy-acp' });
 
     const snapshot = await new AntigravityUsageMeter(manager).getSnapshot(ep!);
     expect(snapshot.account).toMatchObject({
@@ -164,7 +164,7 @@ describe('agy acp log port parsing and external endpoint usage polling', () => {
 
     // Clearing a different port leaves the active external endpoint intact.
     manager.clearExternalEndpoint(51717);
-    expect(manager.currentEndpoint()).toEqual({ httpsPort: 61302, csrf: '', owned: false });
+    expect(manager.currentEndpoint()).toEqual({ httpsPort: 61302, csrf: '', owned: false, source: 'agy-acp' });
 
     manager.clearExternalEndpoint(61302);
     expect(manager.currentEndpoint()).toBeNull();

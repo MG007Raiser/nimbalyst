@@ -621,9 +621,17 @@ export class GeminiAntigravityProvider extends BaseAgentProvider {
       return;
     }
     const port = await readAgyHttpsPortFromLogFile(this.acpLogFilePath);
-    if (port !== null && port !== this.registeredEndpointPort) {
+    if (port === null) {
+      return;
+    }
+    // Every Gemini session runs its own agy process and registers into one
+    // shared manager, so another session closing can clear this session's live
+    // endpoint. Re-register whenever the manager is not pointing at our port,
+    // not only when the port changes.
+    const manager = AntigravityServerManager.shared();
+    if (port !== this.registeredEndpointPort || manager.currentEndpoint()?.httpsPort !== port) {
       this.registeredEndpointPort = port;
-      AntigravityServerManager.shared().registerExternalEndpoint({
+      manager.registerExternalEndpoint({
         httpsPort: port,
         csrf: '',
       });

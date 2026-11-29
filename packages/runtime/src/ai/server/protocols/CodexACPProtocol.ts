@@ -23,6 +23,7 @@
  */
 
 import { spawn, type ChildProcessWithoutNullStreams } from 'child_process';
+import { terminateOwnedProcessTree } from './processTreeTermination';
 import { existsSync, promises as fs } from 'fs';
 import path from 'path';
 import { createRequire } from 'module';
@@ -114,6 +115,12 @@ export interface CodexACPProtocolDeps {
   envLoader?: () => Record<string, string>;
   /** Optional callback invoked when the spawned subprocess exits or is destroyed. */
   onProcessExit?: () => void;
+  /**
+   * Terminates the spawned agent and its descendants on `destroy()`. Defaults to
+   * `terminateOwnedProcessTree`, because on Windows `ChildProcess.kill()` stops
+   * only the direct child and leaves the agent's shell and tool processes running.
+   */
+  terminateProcessTree?: (child: ChildProcessWithoutNullStreams) => void;
   /**
    * Map Nimbalyst workspace permission modes (`'ask'`, `'allow-all'`, `'bypass-all'`)
    * to the agent's ACP mode id. Defaults to Codex ACP's `'full-access'` / `'auto'`.
@@ -257,6 +264,7 @@ export class CodexACPProtocol implements AgentProtocol {
 
   private apiKey: string;
   private readonly spawnProcess;
+  private readonly terminateProcessTree: (child: ChildProcessWithoutNullStreams) => void;
   private readonly agentLabel: string;
   private readonly logPrefix: string;
   private readonly apiKeyEnvVar: string | null;
@@ -289,6 +297,7 @@ export class CodexACPProtocol implements AgentProtocol {
     this.logPrefix = deps?.logPrefix ?? 'CodexACPProtocol';
     this.apiKeyEnvVar = deps?.apiKeyEnvVar === undefined ? 'OPENAI_API_KEY' : deps.apiKeyEnvVar;
     this.spawnProcess = deps?.spawnProcess ?? spawn;
+    this.terminateProcessTree = deps?.terminateProcessTree ?? ((child) => terminateOwnedProcessTree(child));
     this.commandResolver = deps?.commandResolver;
     this.explicitCommand = deps?.command;
     const isDefaultCodex = this.platform === 'codex-acp';
@@ -549,9 +558,12 @@ export class CodexACPProtocol implements AgentProtocol {
     this.sessionConfigs.clear();
     this.knownSessionIds.clear();
 
-    const hadChild = this.childProcess !== null;
-    this.childProcess?.kill();
+    const child = this.childProcess;
+    const hadChild = child !== null;
     this.childProcess = null;
+    if (child) {
+      this.terminateProcessTree(child);
+    }
     this.connection = null;
     this.initializationPromise = null;
     if (hadChild) {

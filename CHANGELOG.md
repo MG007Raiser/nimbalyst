@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 <!-- Changes to existing functionality go here -->
+- Gemini sessions run through Google's Antigravity CLI (`agy acp`), so Gemini can search the web, use Nimbalyst's tools, and offer the full Gemini 4 model list.
 
 ### Fixed
 <!-- Bug fixes go here -->

@@ -247,6 +247,38 @@ describe('CodexACPProtocol', () => {
       fs.rmSync(workspacePath, { recursive: true, force: true });
     }
   }, 15000);
+
+  it('terminates the spawned agent through the process-tree terminator on destroy', async () => {
+    const workspacePath = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-acp-destroy-'));
+    const terminated: Array<number | undefined> = [];
+    let exitCount = 0;
+    const protocol = new CodexACPProtocol('', {
+      platform: 'antigravity-gemini-acp',
+      apiKeyEnvVar: null,
+      command: process.execPath,
+      args: [agyFixturePath()],
+      onProcessExit: () => { exitCount += 1; },
+      terminateProcessTree: (child) => {
+        terminated.push(child.pid);
+        child.kill();
+      },
+    });
+
+    try {
+      await protocol.createSession({ workspacePath, permissionMode: 'ask' });
+      protocol.destroy();
+      expect(terminated).toHaveLength(1);
+      expect(typeof terminated[0]).toBe('number');
+      expect(exitCount).toBe(1);
+
+      // A second destroy has no child left to terminate.
+      protocol.destroy();
+      expect(terminated).toHaveLength(1);
+    } finally {
+      protocol.destroy();
+      fs.rmSync(workspacePath, { recursive: true, force: true });
+    }
+  }, 15000);
 });
 
 describe('appendBoundedTail', () => {

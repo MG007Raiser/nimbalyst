@@ -164,4 +164,26 @@ describe('GeminiUsageService hub discovery', () => {
     expect(server.currentEndpoint()).toBe(attached);
     expect(data.available).toBe(false);
   });
+
+  // The provider registers the `agy acp` endpoint from agy's log and clears it
+  // when agy exits. If the usage poll dropped it on a refused connection, the
+  // provider would never re-register the same port, and the poll could attach
+  // to an unrelated Antigravity desktop hub instead.
+  it('keeps an agy acp endpoint when the usage RPC refuses the connection', async () => {
+    const server = AntigravityServerManager.shared();
+    server.registerExternalEndpoint({ httpsPort: 52847 });
+    const agyEndpoint = server.currentEndpoint();
+    const clearSpy = vi.spyOn(server, 'clearEndpoint');
+    const findRunning = vi.spyOn(server, 'findRunningEndpoint');
+    vi.spyOn(AntigravityUsageMeter.prototype, 'getSnapshot').mockRejectedValueOnce(
+      new Error('connect ECONNREFUSED 127.0.0.1:52847'),
+    );
+
+    const data = await geminiUsageService.refresh();
+
+    expect(clearSpy).not.toHaveBeenCalled();
+    expect(findRunning).not.toHaveBeenCalled();
+    expect(server.currentEndpoint()).toBe(agyEndpoint);
+    expect(data.available).toBe(false);
+  });
 });

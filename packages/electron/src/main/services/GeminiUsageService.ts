@@ -195,9 +195,10 @@ class GeminiUsageServiceImpl {
    * already-running Antigravity hub (`findRunningEndpoint()`). If an attached
    * hub refuses the connection (it restarted on a new port), clears the stale
    * endpoint and retries hub discovery once before reporting unavailable.
-   * An owned endpoint, or any other error such as a timeout on a busy server,
-   * is left in place: clearing a live owned server's endpoint would make the
-   * next turn spawn a second language server and orphan the first.
+   * An owned endpoint, an `agy acp` endpoint, or any other error such as a
+   * timeout on a busy server, is left in place: clearing a live owned server's
+   * endpoint would make the next turn spawn a second language server and orphan
+   * the first, and the Gemini provider would not re-register the same agy port.
    */
   private async fetchSnapshot(): Promise<GeminiUsageSnapshotResult> {
     const server = AntigravityServerManager.shared();
@@ -214,7 +215,10 @@ class GeminiUsageServiceImpl {
       const snapshot = await new AntigravityUsageMeter(server).getSnapshot(endpoint);
       return { available: true, snapshot };
     } catch (error) {
-      if (endpoint.owned || !isEndpointGoneError(error)) {
+      // Only an attached desktop hub is cleared and rediscovered. An owned
+      // server and an `agy acp` endpoint belong to processes Nimbalyst manages,
+      // which re-register or clear them themselves.
+      if (endpoint.owned || endpoint.source === 'agy-acp' || !isEndpointGoneError(error)) {
         return {
           available: false,
           error: error instanceof Error ? error.message : 'Unknown error reading Gemini usage',

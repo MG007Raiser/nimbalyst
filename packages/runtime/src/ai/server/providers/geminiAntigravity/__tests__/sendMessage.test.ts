@@ -251,6 +251,7 @@ describe('GeminiAntigravityProvider (ACP)', () => {
         httpsPort: 57147,
         csrf: '',
         owned: false,
+        source: 'agy-acp',
       });
     } finally {
       logProvider.destroy();
@@ -259,4 +260,47 @@ describe('GeminiAntigravityProvider (ACP)', () => {
 
     expect(AntigravityServerManager.shared().currentEndpoint()).toBeNull();
   }, 15000);
+
+  // Each Gemini session has its own agy process and port, and they share one
+  // AntigravityServerManager. When another session's agy closes, it clears the
+  // shared endpoint; this session must put its own port back on its next turn.
+  it('re-registers its agy port after another Gemini session cleared the shared endpoint', async () => {
+    const manager = AntigravityServerManager.shared();
+    manager.clearExternalEndpoint();
+    const acpLogPath = path.join(workspacePath, 'agy-acp-multi.log');
+    const logProtocol = new CodexACPProtocol('', {
+      platform: 'antigravity-gemini-acp',
+      agentLabel: 'Antigravity ACP',
+      logPrefix: 'GeminiACPProtocol',
+      apiKeyEnvVar: null,
+      command: process.execPath,
+      argsResolver: () => [agyFixturePath(), '--cli_log_file', acpLogPath],
+      env: { AGY_ACP_TEST_HTTPS_PORT: '57148' },
+      mapPermissionMode: mapAgyPermissionMode,
+      applyModel: true,
+    });
+    const logProvider = new GeminiAntigravityProvider({
+      protocol: logProtocol,
+      acpLogFilePath: acpLogPath,
+    });
+
+    try {
+      await logProvider.initialize({ model: 'antigravity-gemini-agent:gemini-4-neon' });
+      await collect(logProvider.sendMessage('first turn', undefined, 'gem-multi', [], workspacePath));
+      expect(manager.currentEndpoint()?.httpsPort).toBe(57148);
+
+      // Another session registers its own agy port, then closes.
+      manager.registerExternalEndpoint({ httpsPort: 57999 });
+      manager.clearExternalEndpoint(57999);
+      expect(manager.currentEndpoint()).toBeNull();
+
+      await collect(logProvider.sendMessage('second turn', undefined, 'gem-multi', [], workspacePath));
+      expect(manager.currentEndpoint()?.httpsPort).toBe(57148);
+    } finally {
+      logProvider.destroy();
+      logProtocol.destroy();
+    }
+
+    expect(manager.currentEndpoint()).toBeNull();
+  }, 20000);
 });

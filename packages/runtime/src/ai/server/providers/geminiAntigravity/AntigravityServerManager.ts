@@ -40,6 +40,12 @@ export interface AntigravityEndpoint {
   csrf: string;
   /** true when we spawned this server ourselves (mode B); false when attached (mode A). */
   owned: boolean;
+  /**
+   * `'agy-acp'` when the Gemini provider registered the language server embedded
+   * in its `agy acp` process. The provider owns that endpoint's lifecycle: it
+   * re-registers it from agy's log and clears it when agy exits.
+   */
+  source?: 'agy-acp';
 }
 
 export interface AntigravityModelInfo {
@@ -235,6 +241,7 @@ export class AntigravityServerManager {
       httpsPort: ep.httpsPort,
       csrf: ep.csrf ?? '',
       owned: false,
+      source: 'agy-acp',
     };
     this.enumCache.clear();
   }

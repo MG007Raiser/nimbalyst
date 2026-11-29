@@ -2,8 +2,9 @@
  * Detects whether a headless CLI agent is not just installed but *usable*, and
  * caches the answer for the enablement gate.
  *
- * Why this exists: Grok Build and Cursor Agent are the only providers whose
- * default on/off state is decided by the machine rather than by a constant.
+ * Why this exists: Grok Build, Cursor Agent and Gemini (the Antigravity CLI,
+ * `agy`) are the providers whose default on/off state is decided by the
+ * machine rather than by a constant.
  * The naive way to do that is to detect at first boot and write
  * `enabled: true` into settings. That is a trap — the user turns the provider
  * off, the next launch detects it again, and the app overrides them. The bug
@@ -14,20 +15,13 @@
  * user has never touched, and an explicit `enabled: false` still wins through
  * the `??`. There is no first-boot decision to get stuck on.
  *
- * "Usable" means installed AND logged in. Both CLIs are commonly present but
+ * "Usable" means installed AND logged in. These CLIs are commonly present but
  * signed out, and enabling on mere presence puts an agent in the model picker
  * that fails on the user's first turn.
  *
- * Gemini is the exception, and deliberately so. Antigravity is a vendor app at
- * a fixed path rather than a CLI on PATH, and its sign-in state is not on disk:
- * the credential is in the macOS keychain (service `gemini`, account
- * `antigravity`). Reading it would raise a keychain prompt, and the only other
- * way to ask is to spawn the ~120MB language server — too heavy for an
- * enablement gate that runs on every model-list read. So Gemini is detected on
- * presence, and a signed-out user gets one clear error on their first turn
- * instead (`GeminiAntigravityProvider.NOT_SIGNED_IN_MESSAGE`). Note this is
- * only marginally weaker than the CLI probes, which also match sign-out
- * negatively and answer "yes" to anything they do not recognize.
+ * For Gemini the probe runs `agy models`, which exits 1 and prints "Please sign
+ * in to view available models" when signed out (agy 1.5.19). Nimbalyst never
+ * reads agy's credential; agy keeps it in the OS keyring and owns sign-in.
  */
 
 import { execFile } from 'child_process';
