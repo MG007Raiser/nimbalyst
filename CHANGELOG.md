@@ -13,10 +13,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 <!-- Changes to existing functionality go here -->
-- Gemini sessions run through Google's Antigravity CLI (`agy acp`), so Gemini can search the web, use Nimbalyst's tools, and offer the full Gemini 4 model list.
 
 ### Fixed
 <!-- Bug fixes go here -->
+
+### Removed
+<!-- Removed features go here -->
+
+## [0.84.501] - 2026-11-30
+
+### Added
+<!-- New features go here -->
+- Dictation on Windows and Linux without an OpenAI key: install the open-source Handy app and its offline transcriber becomes a speech engine in Settings > Dictation (Auto picks it before OpenAI). Pick one of the models downloaded inside Handy, or point the setting at an unusual install location. Words arrive once you stop talking; audio never leaves the machine
+- While dictating, a status row above the agent input shows "Listening..." and then "Transcribing..." with an elapsed counter, and the microphone button shows the same states, so you can see the microphone is still on
+- Dictate answers to the assistant's questions: the microphone button also sits beside the "Other" answer box of question cards (AskUserQuestion, PromptForUserInput and interactive prompts)
+
+### Changed
+<!-- Changes to existing functionality go here -->
+- Gemini sessions run through Google's Antigravity CLI (`agy acp`), so Gemini can search the web, use Nimbalyst's tools, ask you questions with answer cards, and offer the full Gemini 4 model list.
+- This fork build updates itself from the MG007Raiser/nimbalyst releases instead of the upstream project's
+
+### Fixed
+<!-- Bug fixes go here -->
+- Windows: packaging links hoisted extra resources with a junction, so the build no longer needs symlink privileges
 
 ### Removed
 <!-- Removed features go here -->
