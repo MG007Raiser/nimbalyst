@@ -40,6 +40,12 @@ export interface AntigravityEndpoint {
   csrf: string;
   /** true when we spawned this server ourselves (mode B); false when attached (mode A). */
   owned: boolean;
+  /**
+   * `'agy-acp'` when the Gemini provider registered the language server embedded
+   * in its `agy acp` process. The provider owns that endpoint's lifecycle: it
+   * re-registers it from agy's log and clears it when agy exits.
+   */
+  source?: 'agy-acp';
 }
 
 export interface AntigravityModelInfo {
@@ -189,12 +195,72 @@ export class AntigravityServerManager {
    * Return the live endpoint if the server is already running, else null.
    *
    * Read-only: this MUST NOT spawn the server or trigger discovery. It only
-   * reflects whatever endpoint ensureRunning() previously established. Used by
-   * the host's usage poller so opening the usage chip never fires up the
-   * language server.
+   * reflects whatever endpoint ensureRunning(), findRunningEndpoint() or
+   * registerExternalEndpoint() previously established. Used by the host's
+   * usage poller so opening the usage chip never fires up the language server.
    */
   currentEndpoint(): AntigravityEndpoint | null {
     return this.endpoint;
+  }
+
+  /**
+   * Return the cached endpoint or attach to an already-running Antigravity hub
+   * without spawning a standalone server. Returns null if Antigravity is not
+   * currently running.
+   */
+  async findRunningEndpoint(): Promise<AntigravityEndpoint | null> {
+    if (this.endpoint) return this.endpoint;
+    const attached = await this.discoverRunningHub();
+    if (attached) {
+      this.endpoint = attached;
+    }
+    return attached;
+  }
+
+  /**
+   * Drop the cached endpoint (and per-endpoint model enum cache) without
+   * killing any owned child. Used by read-only consumers like usage polling
+   * to recover when an attached hub restarts on a new port.
+   */
+  clearEndpoint(): void {
+    this.endpoint = null;
+    this.enumCache.clear();
+  }
+
+  /**
+   * Register an externally managed language server endpoint (e.g., the
+   * embedded HTTPS server started by `agy acp`). Read-only consumers such as
+   * `GeminiUsageService` can query `currentEndpoint()` and
+   * `AntigravityUsageMeter` against it without spawning a standalone hub.
+   */
+  registerExternalEndpoint(ep: { httpsPort: number; csrf?: string }): void {
+    if (!Number.isInteger(ep.httpsPort) || ep.httpsPort <= 0 || ep.httpsPort > 65_535) {
+      return;
+    }
+    this.endpoint = {
+      httpsPort: ep.httpsPort,
+      csrf: ep.csrf ?? '',
+      owned: false,
+      source: 'agy-acp',
+    };
+    this.enumCache.clear();
+  }
+
+  /**
+   * Clear a previously registered external endpoint when its owning process
+   * exits. When `httpsPort` is provided, only clears if that port is still the
+   * active external endpoint so an idle provider teardown cannot clobber a
+   * newer live server.
+   */
+  clearExternalEndpoint(httpsPort?: number): void {
+    if (!this.endpoint || this.endpoint.owned) {
+      return;
+    }
+    if (httpsPort !== undefined && this.endpoint.httpsPort !== httpsPort) {
+      return;
+    }
+    this.endpoint = null;
+    this.enumCache.clear();
   }
 
   /** Stop the server if we own it. No-op when attached to the IDE's hub. */
@@ -241,6 +307,13 @@ export class AntigravityServerManager {
         if (err) reject(err);
         else resolve(value as T);
       };
+      const headers: Record<string, string | number> = {
+        'Content-Type': 'application/json',
+        'Content-Length': payload.length,
+      };
+      if (ep.csrf) {
+        headers['x-codeium-csrf-token'] = ep.csrf;
+      }
       const req = https.request(
         {
           host: '127.0.0.1',
@@ -249,11 +322,7 @@ export class AntigravityServerManager {
           method: 'POST',
           // The server uses a self-signed cert on localhost.
           rejectUnauthorized: false,
-          headers: {
-            'Content-Type': 'application/json',
-            'Content-Length': payload.length,
-            'x-codeium-csrf-token': ep.csrf,
-          },
+          headers,
           timeout: timeoutMs,
         },
         (res) => {
@@ -430,6 +499,9 @@ export class AntigravityServerManager {
   // ---- mode A: discover a running hub ------------------------------------
 
   private async discoverRunningHub(): Promise<AntigravityEndpoint | null> {
+    const daemonHub = await this.discoverDaemonHub();
+    if (daemonHub) return daemonHub;
+
     if (process.platform === 'darwin') {
       return this.discoverMacOSHub();
     }
@@ -459,6 +531,79 @@ export class AntigravityServerManager {
       if (await this.isHealthy(ep)) return ep;
     }
     return null;
+  }
+
+  /**
+   * Discover an already-running Antigravity hub from daemon metadata files
+   * (`~/.gemini/antigravity/daemon/hub_*.json`).
+   *
+   * Antigravity 2.34+ no longer passes `--csrf_token` on the language_server
+   * command line; instead it writes `{ pid, httpsPort, csrfToken }` to a daemon
+   * JSON file. Checking these files first works cross-platform (macOS, Linux,
+   * Windows) and avoids spawning `ps`/`lsof` when the metadata is present.
+   */
+  private async discoverDaemonHub(
+    daemonDir = path.join(os.homedir(), '.gemini', 'antigravity', 'daemon'),
+  ): Promise<AntigravityEndpoint | null> {
+    let entries: string[];
+    try {
+      entries = await fs.promises.readdir(daemonDir);
+    } catch {
+      return null;
+    }
+
+    const candidates: Array<{ httpsPort: number; csrf: string; pid?: number; mtimeMs: number }> = [];
+    for (const entry of entries) {
+      if (!/^hub_.*\.json$/i.test(entry)) continue;
+      const fullPath = path.join(daemonDir, entry);
+      try {
+        const [stat, raw] = await Promise.all([
+          fs.promises.stat(fullPath),
+          fs.promises.readFile(fullPath, 'utf8'),
+        ]);
+        const parsed = JSON.parse(raw) as {
+          pid?: unknown;
+          httpsPort?: unknown;
+          csrfToken?: unknown;
+        };
+        const httpsPort = typeof parsed.httpsPort === 'number' ? parsed.httpsPort : NaN;
+        const csrf = typeof parsed.csrfToken === 'string' ? parsed.csrfToken.trim() : '';
+        const pid = typeof parsed.pid === 'number' && Number.isInteger(parsed.pid) && parsed.pid > 0
+          ? parsed.pid
+          : undefined;
+        if (!Number.isInteger(httpsPort) || httpsPort <= 0 || httpsPort > 65_535 || !csrf) {
+          continue;
+        }
+        candidates.push({ httpsPort, csrf, pid, mtimeMs: stat.mtimeMs });
+      } catch {
+        /* ignore malformed or concurrently removed daemon files */
+      }
+    }
+
+    // Prefer the most recently written daemon metadata file first.
+    candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+    for (const candidate of candidates) {
+      if (candidate.pid !== undefined && !this.isPidAlive(candidate.pid)) {
+        continue;
+      }
+      const ep: AntigravityEndpoint = {
+        httpsPort: candidate.httpsPort,
+        csrf: candidate.csrf,
+        owned: false,
+      };
+      if (await this.isHealthy(ep)) return ep;
+    }
+    return null;
+  }
+
+  private isPidAlive(pid: number): boolean {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (err) {
+      return (err as NodeJS.ErrnoException)?.code === 'EPERM';
+    }
   }
 
   /**
@@ -693,6 +838,39 @@ function parseLsofListenerPorts(output: string): number[] {
     if (Number.isInteger(port) && port > 0 && port <= 65_535) ports.add(port);
   }
   return [...ports].sort((a, b) => a - b);
+}
+
+const AGY_HTTPS_PORT_LOG_RE = /Language server listening on random port at (\d+) for HTTPS\b/g;
+
+/**
+ * Extract the embedded language server's HTTPS (gRPC) port from an `agy acp`
+ * `--cli_log_file` log. Returns the last valid port in the log so appended or
+ * restarted logs resolve to the newest listener, or null if not yet logged.
+ */
+export function parseAgyHttpsPortFromLog(logContent: string): number | null {
+  let latestPort: number | null = null;
+  AGY_HTTPS_PORT_LOG_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = AGY_HTTPS_PORT_LOG_RE.exec(logContent)) !== null) {
+    const port = Number(match[1]);
+    if (Number.isInteger(port) && port > 0 && port <= 65_535) {
+      latestPort = port;
+    }
+  }
+  return latestPort;
+}
+
+/**
+ * Read an `agy acp` CLI log file and extract its embedded HTTPS language server
+ * port. Returns null if the file does not exist yet or contains no port line.
+ */
+export async function readAgyHttpsPortFromLogFile(logPath: string): Promise<number | null> {
+  try {
+    const content = await fs.promises.readFile(logPath, 'utf8');
+    return parseAgyHttpsPortFromLog(content);
+  } catch {
+    return null;
+  }
 }
 
 function delay(ms: number): Promise<void> {

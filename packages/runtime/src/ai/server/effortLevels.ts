@@ -36,6 +36,8 @@ const EFFORT_RANK: Record<EffortLevel, number> = {
  * ceiling is rejected by codex, so callers clamp rather than pass through.
  */
 const CODEX_EFFORT_CEILINGS: Readonly<Record<string, EffortLevel>> = {
+  'gpt-6.2-sol': 'ultra',
+  'gpt-6.2-astra': 'ultra',
   'gpt-6-astra': 'ultra',
   'gpt-6.1-sol': 'ultra',
   'gpt-6.1-terra': 'ultra',
@@ -50,49 +52,17 @@ const CODEX_EFFORT_CEILINGS: Readonly<Record<string, EffortLevel>> = {
 };
 
 /**
- * Ceilings learned at runtime from the live catalog (`model/list`), keyed by
- * bare slug. They win over the static table, so a model the bundled codex
- * adds gets its real ceiling without a code change (#675). Main fills this
- * after each catalog read; the renderer fills its own copy from the fetched
- * model list, because the two processes do not share module state.
- */
-const registeredCodexEffortCeilings = new Map<string, EffortLevel>();
-
-export function registerCodexEffortCeilings(ceilings: Readonly<Record<string, EffortLevel>>): void {
-  for (const [modelId, ceiling] of Object.entries(ceilings)) {
-    if (modelId && ceiling in EFFORT_RANK) {
-      registeredCodexEffortCeilings.set(stripProviderPrefix(modelId), ceiling);
-    }
-  }
-}
-
-/** Registers every Codex entry of a fetched catalog that carries `effortCeiling`. */
-export function registerCodexEffortCeilingsFromModels(
-  models: ReadonlyArray<{ id: string; effortCeiling?: EffortLevel }>,
-): void {
-  const ceilings: Record<string, EffortLevel> = {};
-  for (const model of models) {
-    if (model.effortCeiling && model.id.toLowerCase().startsWith('openai-codex')) {
-      ceilings[model.id] = model.effortCeiling;
-    }
-  }
-  registerCodexEffortCeilings(ceilings);
-}
-
-export function clearRegisteredCodexEffortCeilings(): void {
-  registeredCodexEffortCeilings.clear();
-}
-
-function lookupCodexEffortCeiling(rawModelId: string): EffortLevel | undefined {
-  return registeredCodexEffortCeilings.get(rawModelId) ?? CODEX_EFFORT_CEILINGS[rawModelId];
-}
-
-/**
  * Unlisted Codex models clamp to xhigh — the behavior every Codex model had
  * before per-model ceilings existed, so an unrecognized id can never start
  * sending a level codex will reject.
  */
 const CODEX_DEFAULT_EFFORT_CEILING: EffortLevel = 'xhigh';
+/** Antigravity Gemini models top out at xhigh (some models clamp lower via ACP configOptions). */
+const GEMINI_DEFAULT_EFFORT_CEILING: EffortLevel = 'xhigh';
+const GEMINI_HIGH_ONLY_MODELS = new Set([
+  'gemini-4-argon',
+  'gemini-3.8-flash',
+]);
 /** Claude's effort slider tops out at max; ultra is Codex-only. */
 const DEFAULT_EFFORT_CEILING: EffortLevel = 'max';
 
@@ -101,25 +71,35 @@ function stripProviderPrefix(modelId: string): string {
   return (separator === -1 ? modelId : modelId.slice(separator + 1)).trim().toLowerCase();
 }
 
+function stripEffortSuffix(bareModelId: string): string {
+  return bareModelId.replace(/-(?:low|medium|high|xhigh)$/, '');
+}
+
 /** Highest effort a Codex model accepts. Takes a bare or provider-prefixed id. */
 export function resolveCodexEffortCeiling(modelId?: string): EffortLevel {
   if (!modelId) {
     return CODEX_DEFAULT_EFFORT_CEILING;
   }
-  return lookupCodexEffortCeiling(stripProviderPrefix(modelId)) ?? CODEX_DEFAULT_EFFORT_CEILING;
+  return CODEX_EFFORT_CEILINGS[stripProviderPrefix(modelId)] ?? CODEX_DEFAULT_EFFORT_CEILING;
 }
 
 /**
  * Highest effort a model accepts, across providers. Codex ids (prefixed or
- * bare) use the catalog ceilings; everything else is Claude, which stops at max.
+ * bare) use the catalog ceilings; Antigravity Gemini models cap at xhigh (or
+ * high for models that do not offer xhigh); everything else is Claude, which
+ * stops at max.
  */
 export function resolveEffortCeiling(modelId?: string): EffortLevel {
   if (!modelId) {
     return DEFAULT_EFFORT_CEILING;
   }
   const raw = stripProviderPrefix(modelId);
-  if (modelId.toLowerCase().startsWith('openai-codex') || lookupCodexEffortCeiling(raw) !== undefined) {
+  if (modelId.toLowerCase().startsWith('openai-codex') || raw in CODEX_EFFORT_CEILINGS) {
     return resolveCodexEffortCeiling(modelId);
+  }
+  if (modelId.toLowerCase().startsWith('antigravity-gemini-agent:') || raw.startsWith('gemini-')) {
+    const base = stripEffortSuffix(raw);
+    return GEMINI_HIGH_ONLY_MODELS.has(base) ? 'high' : GEMINI_DEFAULT_EFFORT_CEILING;
   }
   return DEFAULT_EFFORT_CEILING;
 }

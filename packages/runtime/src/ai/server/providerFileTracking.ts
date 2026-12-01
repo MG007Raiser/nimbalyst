@@ -42,12 +42,38 @@ export type FileChangeFidelity = 'structured' | 'tool-args' | 'none';
  * provider already reports the truth, so guessing on top of it can only add
  * disagreement.
  */
-export type WorkspaceFileAttributionMode = 'fuzzy' | 'disabled';
+export type WorkspaceFileAttributionMode = 'fuzzy' | 'disabled' | 'shell-window';
 
 export function attributionModeForFileChangeFidelity(
   fidelity: FileChangeFidelity,
 ): WorkspaceFileAttributionMode {
   return fidelity === 'structured' ? 'disabled' : 'fuzzy';
+}
+
+/**
+ * Providers whose shell commands are bracketed by in-process pre/post hooks.
+ * They use `'shell-window'`: path tools keep their exact rows, Bash edits are
+ * linked only from the hook window (`claudeShellTracking.ts`), and neither the
+ * fuzzy watcher matcher nor the command-text scraper writes rows for them.
+ * Overlapping windows abstain instead of guessing (decided 2026-11-20).
+ */
+const SHELL_WINDOW_PROVIDERS: ReadonlySet<string> = new Set(['claude-code']);
+
+/**
+ * Attribution mode for a provider, given its fidelity. `shellWindowAvailable`
+ * is false when the host has no shell tracker; the provider then keeps the
+ * fuzzy watcher rather than losing Bash attribution altogether.
+ */
+export function attributionModeForProvider(
+  providerType: string | null | undefined,
+  fidelity: FileChangeFidelity,
+  shellWindowAvailable: boolean,
+): WorkspaceFileAttributionMode {
+  const mode = attributionModeForFileChangeFidelity(fidelity);
+  if (mode === 'fuzzy' && shellWindowAvailable && providerType && SHELL_WINDOW_PROVIDERS.has(providerType)) {
+    return 'shell-window';
+  }
+  return mode;
 }
 
 /**
@@ -104,16 +130,10 @@ export const BUILTIN_FILE_CHANGE_FIDELITY: Readonly<Record<AIProviderType, FileC
     // typed `deleteToolCall` reports removals with the file's `prevContent`.
     'cursor-agent': 'structured',
 
-    // Nimbalyst performs Gemini's writes itself, so `GeminiAntigravityProvider`
-    // emits a pre-edit baseline read microseconds before the write — a better
-    // baseline than any `'structured'` provider's. It still declares
-    // `'tool-args'`, and the distinction matters: Gemini's toolset is
-    // `read_file`, `list_files`, `search_files`, `write_file`, `run_command`.
-    // There is no delete and no move, so every removal is an opaque `rm` inside
-    // `run_command`. `'structured'` would switch the watcher off and make those
-    // removals — and anything a build step touches — silently disappear from
-    // the sidebar. Identical reasoning to `grok-build` above; the snapshots are
-    // additive on top, not a substitute for the watcher.
+    // Runs through `agy acp` via the shared ACP protocol, with pre/post write
+    // hooks (`onBeforeFileWrite` / `onTurnFilesEdited`) and tool-call locations,
+    // matching `openai-codex-acp`. Shell-driven deletes/moves remain the
+    // watcher's job, so fidelity stays `'tool-args'`.
     'antigravity-gemini-agent': 'tool-args',
   });
 
@@ -154,12 +174,9 @@ export const PROVIDER_EDIT_TOOL_NAMES: Readonly<Record<AIProviderType, readonly 
     // result, so it needs no disk-snapshot tag.
     'cursor-agent': Object.freeze([]),
 
-    // Empty on purpose despite `write_file` being a real edit tool. This table
-    // drives a disk-read snapshot taken when the tool call is *announced*;
-    // Gemini instead emits `pre_edit_snapshot` with `authoritative: true` from
-    // inside its write path, which is strictly better and would collide with a
-    // tag written from here for the same toolUseId.
-    'antigravity-gemini-agent': Object.freeze([]),
+    'antigravity-gemini-agent': Object.freeze([
+      'Edit', 'Write', 'ApplyPatch', 'edit', 'write', 'apply_patch', 'edit_file', 'write_file',
+    ]),
   });
 
 /**
