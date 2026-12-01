@@ -12,6 +12,7 @@
  */
 import { describe, expect, it } from 'vitest';
 
+import { isQuestionTool } from '../../interactivePromptTools';
 import { GeminiAntigravityRawParser } from '../parsers/GeminiAntigravityRawParser';
 import { selectRawParser } from '../processDescriptor';
 import { projectRawMessagesToViewMessages } from '../projectRawMessages';
@@ -282,6 +283,48 @@ describe('GeminiAntigravityRawParser', () => {
         toolName: 'WebSearch',
         providerToolCallId: 'call_1',
       });
+    });
+
+    it('maps agy MCP titles to mcp__ names so question widgets render', async () => {
+      // agy titles Nimbalyst MCP calls `Run mcp_<server>_<tool>` with kind
+      // `other`. Kept as the raw title, PromptForUserInput rendered as a plain
+      // tool row and the user had no way to answer the waiting question.
+      const p = new GeminiAntigravityRawParser();
+      const call = (toolCallId: string, title: string) => p.parseMessage(
+        raw({
+          content: JSON.stringify({
+            type: 'session/update',
+            sessionId: 'acp-1',
+            update: {
+              sessionUpdate: 'tool_call',
+              toolCallId,
+              kind: 'other',
+              status: 'in_progress',
+              title,
+              rawInput: { title: 'Confirm', fields: [{ id: 'a', type: 'confirm', label: 'Go?' }] },
+            },
+          }),
+        }),
+        CONTEXT,
+      );
+
+      const question = await call('call_q', 'Run mcp_nimbalyst_PromptForUserInput');
+      expect(question[0]).toMatchObject({
+        type: 'tool_call_started',
+        toolName: 'mcp__nimbalyst__PromptForUserInput',
+        providerToolCallId: 'call_q',
+      });
+      expect(isQuestionTool((question[0] as { toolName: string }).toolName)).toBe(true);
+
+      const commit = await call('call_c', 'Run mcp_nimbalyst_developer_git_commit_proposal');
+      expect(commit[0]).toMatchObject({ toolName: 'mcp__nimbalyst__developer_git_commit_proposal' });
+
+      const host = await call('call_h', 'Run mcp_nimbalyst-host_send_prompt');
+      expect(host[0]).toMatchObject({ toolName: 'mcp__nimbalyst-host__send_prompt' });
+
+      // agy's own tools keep their title.
+      const internal = await call('call_i', 'Run update_steps');
+      expect(internal[0]).toMatchObject({ toolName: 'Run update_steps' });
     });
   });
 });

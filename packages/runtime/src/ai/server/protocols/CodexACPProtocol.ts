@@ -64,6 +64,7 @@ import {
   ToolResult,
 } from './ProtocolInterface';
 import { scrubProviderApiKeys } from '../providerApiKeyScrub';
+import { parseAgyMcpToolTitle } from '../transcript/utils';
 import { buildDocumentAttachmentPromptText } from '../providers/codex/documentAttachmentPrompt';
 import type { ToolPermissionScope } from '../providers/ProviderPermissionMixin';
 
@@ -1058,6 +1059,11 @@ export class CodexACPProtocol implements AgentProtocol {
     }
 
     const cleaned = title.trim().replace(/^Tool:\s*/i, '');
+
+    const agyMcpName = parseAgyMcpToolTitle(cleaned);
+    if (agyMcpName) {
+      return agyMcpName;
+    }
 
     const match = /^([A-Za-z0-9_-]+)[./]([A-Za-z0-9_-]+)/.exec(cleaned);
     if (match) {

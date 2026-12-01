@@ -19,7 +19,7 @@
  * convention so reload behaves the same as live streaming.
  */
 import type { RawMessage } from '../TranscriptTransformer';
-import { parseMcpToolName } from '../utils';
+import { parseAgyMcpToolTitle, parseMcpToolName } from '../utils';
 import type {
   IRawMessageParser,
   ParseContext,
@@ -422,6 +422,11 @@ export class CodexACPRawParser implements IRawMessageParser {
     }
 
     const cleaned = title.trim().replace(/^Tool:\s*/i, '');
+
+    const agyMcpName = parseAgyMcpToolTitle(cleaned);
+    if (agyMcpName) {
+      return agyMcpName;
+    }
 
     const match = /^([A-Za-z0-9_-]+)[./]([A-Za-z0-9_-]+)/.exec(cleaned);
     if (match) {

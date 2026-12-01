@@ -279,6 +279,18 @@ describe('CodexACPProtocol', () => {
       fs.rmSync(workspacePath, { recursive: true, force: true });
     }
   }, 15000);
+
+  it('names agy MCP tool calls mcp__<server>__<tool> on the live stream', () => {
+    // The live path and CodexACPRawParser must agree, or a question renders as
+    // a widget only after reload. agy titles these `Run mcp_<server>_<tool>`.
+    const protocol = new CodexACPProtocol('', { platform: 'antigravity-gemini-acp', apiKeyEnvVar: null });
+    const derive = (title: string, kind: string) =>
+      (protocol as unknown as { deriveToolName(t: string, k: string): string }).deriveToolName(title, kind);
+    expect(derive('Run mcp_nimbalyst_PromptForUserInput', 'other')).toBe('mcp__nimbalyst__PromptForUserInput');
+    expect(derive('Run mcp_nimbalyst_display_to_user', 'other')).toBe('mcp__nimbalyst__display_to_user');
+    expect(derive('Run update_steps', 'other')).toBe('Run update_steps');
+    expect(derive('nimbalyst/PromptForUserInput', 'other')).toBe('mcp__nimbalyst__PromptForUserInput');
+  });
 });
 
 describe('appendBoundedTail', () => {

@@ -14,3 +14,16 @@ export function parseMcpToolName(toolName: string): { server: string; tool: stri
   const server = parts.slice(1, -1).join('__');
   return { server, tool };
 }
+
+/**
+ * agy (`agy acp`) titles MCP tool calls `Run mcp_<server>_<tool>` with ACP
+ * kind `other`, e.g. `Run mcp_nimbalyst_PromptForUserInput`. Returns the
+ * `mcp__<server>__<tool>` name the widget registry and the interactive-prompt
+ * checks expect, or null when the title is not in that form. Nimbalyst's
+ * server names use dashes, never underscores, so the server ends at the first
+ * underscore; tool names keep theirs (`developer_git_commit_proposal`).
+ */
+export function parseAgyMcpToolTitle(title: string): string | null {
+  const match = /^(?:Run\s+)?mcp_([A-Za-z0-9-]+)_([A-Za-z0-9_.-]+)$/.exec(title.trim());
+  return match ? `mcp__${match[1]}__${match[2]}` : null;
+}
