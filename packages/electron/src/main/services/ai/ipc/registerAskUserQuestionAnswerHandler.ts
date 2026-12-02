@@ -244,7 +244,9 @@ export function registerAskUserQuestionAnswerHandler(
               sessionId: resolvedSessionId,
               promptId: questionId,
               message: resumeMessage,
+              workspacePath: session.workspacePath,
               publish: (id) => ctx.publishQueueStateToSync(id),
+              drive: (id, path) => ctx.driveQueuedPrompts(id, path, 'session-idle'),
             });
           } catch (err) {
             logger.main.error(`[AIService] Failed to queue the AskUserQuestion answer for ${questionId}: ${err}`);

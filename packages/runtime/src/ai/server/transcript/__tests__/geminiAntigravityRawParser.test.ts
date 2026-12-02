@@ -392,6 +392,33 @@ describe('GeminiAntigravityRawParser', () => {
       expect(partitionUnansweredQuestions(view).open.map((q) => q.id)).toEqual([CARD_ID]);
     });
 
+    it('leaves a multiple-choice question open too', async () => {
+      const ask = {
+        ...toolCall,
+        title: 'Run mcp_nimbalyst_AskUserQuestion',
+        rawInput: { questions: [{ question: 'Which one?', header: 'Pick', multiSelect: false, options: [{ label: 'A' }, { label: 'B' }] }] },
+      };
+      const view = await projectRawMessagesToViewMessages(
+        [
+          update(1, { ...ask, status: 'in_progress', sessionUpdate: 'tool_call' }),
+          update(2, { ...ask, status: 'failed', sessionUpdate: 'tool_call_update', rawOutput: AGY_TIMEOUT }),
+        ],
+        'antigravity-gemini-agent',
+      );
+      expect(questionCards(view)[0].toolCall).toMatchObject({ status: 'running', isError: false });
+      expect(questionCards(view)[0].toolCall?.result).toBeUndefined();
+    });
+
+    it('keeps the same error on another provider, where no question is waiting behind it', async () => {
+      // Only agy reports an abandoned question this way. The same rows through
+      // the Codex ACP provider must stay an error.
+      const cards = questionCards(
+        await projectRawMessagesToViewMessages(abandonedQuestion, 'openai-codex-acp'),
+      );
+      expect(cards).toHaveLength(1);
+      expect(cards[0].toolCall).toMatchObject({ isError: true, result: AGY_TIMEOUT });
+    });
+
     it('still shows the timeout on a tool that asks the user nothing', async () => {
       const screenshot = { ...toolCall, title: 'Run mcp_nimbalyst_capture_editor_screenshot', rawInput: {} };
       const view = await projectRawMessagesToViewMessages(
@@ -443,6 +470,22 @@ describe('GeminiAntigravityRawParser', () => {
       expect(cards).toHaveLength(1);
       expect(cards[0].toolCall?.isError).toBe(false);
       expect(JSON.parse(String(cards[0].toolCall?.result))).toMatchObject({ answers, cancelled: false });
+    });
+
+    it('hides a multiple-choice answer row and keeps prose the model wrote as JSON', async () => {
+      const prose = JSON.stringify({ type: 'note', text: 'kept verbatim' });
+      const view = await projectRawMessagesToViewMessages(
+        [
+          raw({
+            id: 1,
+            source: 'claude-code',
+            content: JSON.stringify({ type: 'ask_user_question_response', questionId: CARD_ID, answers: { Q: 'A' }, cancelled: false }),
+          }),
+          raw({ id: 2, content: prose, metadata: { role: 'assistant' } }),
+        ],
+        'antigravity-gemini-agent',
+      );
+      expect(view.filter((m) => m.type === 'assistant_message').map((m) => m.text)).toEqual([prose]);
     });
 
     it('does not print an answer row as assistant text when the waiter took it', async () => {
