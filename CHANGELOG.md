@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 <!-- Bug fixes go here -->
+- Gemini: a question stays answerable when you take more than 3 minutes. Gemini's CLI stops waiting after 3 minutes, which used to turn the card into "Input Blocked" with nothing to click. The card now stays open, and your answer continues the session, or is delivered when Gemini finishes if it is still working
+- Gemini: answering a question no longer prints the raw answer record as assistant text in the transcript
 
 ### Removed
 <!-- Removed features go here -->

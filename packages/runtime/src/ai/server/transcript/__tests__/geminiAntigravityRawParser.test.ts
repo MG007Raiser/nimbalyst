@@ -12,7 +12,7 @@
  */
 import { describe, expect, it } from 'vitest';
 
-import { isQuestionTool } from '../../interactivePromptTools';
+import { isQuestionTool, partitionUnansweredQuestions } from '../../interactivePromptTools';
 import { GeminiAntigravityRawParser } from '../parsers/GeminiAntigravityRawParser';
 import { selectRawParser } from '../processDescriptor';
 import { projectRawMessagesToViewMessages } from '../projectRawMessages';
@@ -325,6 +325,154 @@ describe('GeminiAntigravityRawParser', () => {
       // agy's own tools keep their title.
       const internal = await call('call_i', 'Run update_steps');
       expect(internal[0]).toMatchObject({ toolName: 'Run update_steps' });
+    });
+  });
+
+  describe('a question agy stops waiting for', () => {
+    // The row sequence agy 1.5 writes for one PromptForUserInput call it gives
+    // up on. agy ends every MCP tool call after 3 minutes; the question itself
+    // is still open on the host.
+    const CARD_ID = 'call_12369502413933324518';
+    const FORM = { title: 'Pick a target', fields: [{ id: 'go', type: 'confirm', label: 'Go?' }] };
+    const AGY_TIMEOUT = 'MCP tool call to server "nimbalyst" timed out after 3m0s: context deadline exceeded';
+    const toolCall = {
+      kind: 'other',
+      rawInput: FORM,
+      title: 'Run mcp_nimbalyst_PromptForUserInput',
+      toolCallId: CARD_ID,
+    };
+    const update = (id: number, body: Record<string, unknown>) => raw({
+      id,
+      content: JSON.stringify({ type: 'session/update', sessionId: 'acp-1', update: body }),
+    });
+    const abandonedQuestion = [
+      raw({ id: 1, direction: 'input', content: 'Audit the two folders' }),
+      update(2, { ...toolCall, status: 'in_progress', sessionUpdate: 'tool_call' }),
+      update(3, { ...toolCall, status: 'pending', sessionUpdate: 'tool_call_update' }),
+      raw({
+        id: 4,
+        content: JSON.stringify({
+          type: 'session/request_permission',
+          sessionId: 'acp-1',
+          request: {
+            sessionId: 'acp-1',
+            options: [
+              { kind: 'allow_once', name: 'Allow', optionId: 'allow' },
+              { kind: 'reject_once', name: 'Deny', optionId: 'deny' },
+            ],
+            toolCall: { ...toolCall, status: 'pending' },
+          },
+        }),
+      }),
+      update(5, { ...toolCall, status: 'in_progress', sessionUpdate: 'tool_call_update' }),
+      update(6, {
+        ...toolCall,
+        status: 'failed',
+        sessionUpdate: 'tool_call_update',
+        rawOutput: AGY_TIMEOUT,
+        content: [{ type: 'content', content: { type: 'text', text: AGY_TIMEOUT } }],
+      }),
+    ];
+    const questionCards = (view: Awaited<ReturnType<typeof projectRawMessagesToViewMessages>>) =>
+      view.filter((m) => m.toolCall?.providerToolCallId === CARD_ID);
+
+    it('leaves the question open for the user to answer', async () => {
+      // The widgets read pending vs finished off `result` and `isError`. Shown
+      // as agy reports it, the card rendered as blocked with nothing to click.
+      const view = await projectRawMessagesToViewMessages(abandonedQuestion, 'antigravity-gemini-agent');
+      const cards = questionCards(view);
+      expect(cards).toHaveLength(1);
+      expect(cards[0].toolCall).toMatchObject({
+        toolName: 'mcp__nimbalyst__PromptForUserInput',
+        arguments: FORM,
+        status: 'running',
+        isError: false,
+      });
+      expect(cards[0].toolCall?.result).toBeUndefined();
+      expect(partitionUnansweredQuestions(view).open.map((q) => q.id)).toEqual([CARD_ID]);
+    });
+
+    it('still shows the timeout on a tool that asks the user nothing', async () => {
+      const screenshot = { ...toolCall, title: 'Run mcp_nimbalyst_capture_editor_screenshot', rawInput: {} };
+      const view = await projectRawMessagesToViewMessages(
+        [
+          update(1, { ...screenshot, status: 'in_progress', sessionUpdate: 'tool_call' }),
+          update(2, { ...screenshot, status: 'failed', sessionUpdate: 'tool_call_update', rawOutput: AGY_TIMEOUT }),
+        ],
+        'antigravity-gemini-agent',
+      );
+      expect(questionCards(view)[0].toolCall).toMatchObject({ isError: true, result: AGY_TIMEOUT });
+    });
+
+    it('completes the card from the answer the user gives afterwards', async () => {
+      // With no waiter left, the answer is persisted as a response row plus a
+      // terminal tool_result keyed by the card (#1647). Neither may show up as
+      // assistant text, and the answer must replace the timeout on the card.
+      const answers = { go: { type: 'confirm', value: true } };
+      const view = await projectRawMessagesToViewMessages(
+        [
+          ...abandonedQuestion,
+          raw({
+            id: 7,
+            source: 'nimbalyst',
+            content: JSON.stringify({
+              type: 'request_user_input_response',
+              promptId: CARD_ID,
+              answers,
+              cancelled: false,
+              respondedAt: 1,
+              respondedBy: 'desktop',
+            }),
+          }),
+          raw({
+            id: 8,
+            source: 'claude-code',
+            content: JSON.stringify({
+              type: 'nimbalyst_tool_result',
+              tool_use_id: CARD_ID,
+              result: JSON.stringify({ answers, cancelled: false, respondedBy: 'desktop', respondedAt: 1 }),
+              is_error: false,
+            }),
+          }),
+        ],
+        'antigravity-gemini-agent',
+      );
+
+      expect(view.filter((m) => m.type === 'assistant_message' && m.text)).toEqual([]);
+      const cards = questionCards(view);
+      expect(cards).toHaveLength(1);
+      expect(cards[0].toolCall?.isError).toBe(false);
+      expect(JSON.parse(String(cards[0].toolCall?.result))).toMatchObject({ answers, cancelled: false });
+    });
+
+    it('does not print an answer row as assistant text when the waiter took it', async () => {
+      // Answered in time: the response row is written beside agy's own result.
+      const answers = { go: { type: 'confirm', value: true } };
+      const view = await projectRawMessagesToViewMessages(
+        [
+          ...abandonedQuestion.slice(0, 5),
+          raw({
+            id: 6,
+            source: 'nimbalyst',
+            content: JSON.stringify({
+              type: 'request_user_input_response',
+              promptId: CARD_ID,
+              answers,
+              cancelled: false,
+            }),
+          }),
+          update(7, {
+            ...toolCall,
+            status: 'completed',
+            sessionUpdate: 'tool_call_update',
+            rawOutput: JSON.stringify({ answers, respondedBy: 'desktop', respondedAt: 1 }),
+          }),
+        ],
+        'antigravity-gemini-agent',
+      );
+
+      expect(view.filter((m) => m.type === 'assistant_message' && m.text)).toEqual([]);
+      expect(JSON.parse(String(questionCards(view)[0].toolCall?.result))).toMatchObject({ answers });
     });
   });
 });

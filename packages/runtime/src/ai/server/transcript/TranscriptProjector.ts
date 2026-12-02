@@ -17,7 +17,12 @@ import type {
   TurnEndedPayload,
   AssistantMessagePayload,
 } from './types';
-import { isBackgroundedToolAck, isInteractiveWidgetTool } from '../interactivePromptTools';
+import {
+  isAbandonedQuestionCallError,
+  isBackgroundedToolAck,
+  isInteractiveWidgetTool,
+  isQuestionTool,
+} from '../interactivePromptTools';
 
 // ---------------------------------------------------------------------------
 // View model types
@@ -297,8 +302,14 @@ function projectEvent(
       // `result`, so suppressing it here keeps a still-waiting prompt
       // answerable no matter which path wrote the acknowledgement -- including
       // transcripts persisted before the parser learned to drop it.
+      // The same holds when agy (Gemini) gives up on a question after its
+      // 3-minute tool-call limit: its timeout error is not the user's answer,
+      // and shown as an error it closed the card with nothing to click.
+      const isAbandonedQuestion =
+        isQuestionTool(p.toolName) && p.isError === true && isAbandonedQuestionCallError(p.result);
       const isStrandedPromptAck =
-        isInteractiveWidgetTool(p.toolName) && isBackgroundedToolAck(p.result);
+        isAbandonedQuestion ||
+        (isInteractiveWidgetTool(p.toolName) && isBackgroundedToolAck(p.result));
       base.toolCall = {
         toolName: p.toolName,
         toolDisplayName: p.toolDisplayName,
@@ -309,7 +320,7 @@ function projectEvent(
         mcpServer: p.mcpServer,
         mcpTool: p.mcpTool,
         result: isStrandedPromptAck ? undefined : p.result,
-        isError: p.isError,
+        isError: isAbandonedQuestion ? false : p.isError,
         exitCode: p.exitCode,
         durationMs: p.durationMs,
         changes: p.changes,

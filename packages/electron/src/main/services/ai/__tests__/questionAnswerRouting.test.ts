@@ -21,6 +21,7 @@ const h = vi.hoisted(() => {
     provider: 'claude-code',
     providerInstance: undefined as undefined | { rejectAskUserQuestion: (...a: unknown[]) => void; abort: () => void },
     queued: new Map<string, { id: string; sessionId: string; prompt: string; documentContext?: unknown }>(),
+    runningTurns: new Set<string>(),
   };
 });
 
@@ -55,6 +56,9 @@ vi.mock('../../../mcp/tools/codexToolCallResolver', () => ({
 vi.mock('../gitCommitProposalPromptUtils', () => ({ getGitCommitProposalResponseChannel: vi.fn(), resolveGitCommitProposalPromptId: vi.fn() }));
 vi.mock('../codexQuestionDelivery', () => ({ deliverCodexQuestionAnswer: vi.fn(), configureCodexQuestionDelivery: vi.fn() }));
 vi.mock('../../SyncManager', () => ({ getSyncProvider: () => null }));
+vi.mock('@nimbalyst/runtime/ai/server/SessionStateManager', () => ({
+  getSessionStateManager: () => ({ isSessionActive: (id: string) => h.runningTurns.has(id) }),
+}));
 vi.mock('../../RepositoryManager', () => ({
   getQueuedPromptsStore: () => ({
     get: async (id: string) => h.queued.get(id) ?? null,
@@ -77,6 +81,7 @@ beforeEach(() => {
   sid = `routing-${++n}`;
   h.rows.length = 0;
   h.queued.clear();
+  h.runningTurns.clear();
   h.provider = 'claude-code';
   h.providerInstance = undefined;
   h.ipcMain.removeAllListeners();
@@ -160,6 +165,59 @@ describe('an answer for a card with no live waiter', () => {
 
     expect(waiter).toHaveBeenCalledWith(null, expect.objectContaining({ promptId: 'toolu_card' }));
     expect(h.rows).toEqual([]);
+  });
+});
+
+// agy (Gemini) ends an MCP tool call after 3 minutes and its model carries on
+// without the answer. The card stays open, so the answer usually arrives while
+// that turn is still running; resuming there would cut the turn off.
+describe('a Gemini answer given after agy stopped waiting', () => {
+  beforeEach(() => { h.provider = 'antigravity-gemini-agent'; });
+
+  it('waits for the running turn to end instead of replacing it', async () => {
+    h.runningTurns.add(sid);
+    const resume = vi.fn(async () => undefined);
+    configureRequestUserInputResume(resume);
+    const sendMessageHandler = vi.fn();
+
+    expect(await respondToForm('call_form')).toMatchObject({ success: true });
+    expect(await answerQuestion(sendMessageHandler, 'call_question')).toEqual({ success: true });
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(resume).not.toHaveBeenCalled();
+    expect(sendMessageHandler).not.toHaveBeenCalled();
+    expect(h.rows.map((row) => row.toolUseId)).toEqual(['call_form', 'call_question']);
+    expect([...h.queued.values()].map((row) => row.prompt)).toEqual([
+      expect.stringContaining('"ok"'),
+      expect.stringMatching(/^\[Resuming after answering a question\]\s+Q: stale$/),
+    ]);
+  });
+
+  it('resumes the session with the answer once the turn is over', async () => {
+    const resume = vi.fn(async () => undefined);
+    configureRequestUserInputResume(resume);
+    const sendMessageHandler = vi.fn();
+
+    expect(await respondToForm('call_form')).toMatchObject({ success: true });
+    expect(await answerQuestion(sendMessageHandler, 'call_question')).toEqual({ success: true });
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(resume).toHaveBeenCalledWith(expect.objectContaining({ sessionId: sid, message: expect.stringContaining('"ok"') }));
+    expect(sendMessageHandler).toHaveBeenCalledTimes(1);
+    expect(h.queued.size).toBe(0);
+  });
+
+  it('leaves other providers resuming straight away', async () => {
+    h.provider = 'claude-code';
+    h.runningTurns.add(sid);
+    const resume = vi.fn(async () => undefined);
+    configureRequestUserInputResume(resume);
+
+    expect(await respondToForm('call_form')).toMatchObject({ success: true });
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(resume).toHaveBeenCalledTimes(1);
+    expect(h.queued.size).toBe(0);
   });
 });
 
