@@ -8,6 +8,7 @@
 import { describe, it, expect } from 'vitest';
 
 import {
+  isAbandonedQuestionCallError,
   isBackgroundedToolAck,
   isInteractiveWidgetTool,
   partitionUnansweredQuestions,
@@ -36,6 +37,23 @@ describe('isBackgroundedToolAck', () => {
     expect(isBackgroundedToolAck(JSON.stringify({ cancelled: true }))).toBe(false);
     expect(isBackgroundedToolAck('')).toBe(false);
     expect(isBackgroundedToolAck(undefined)).toBe(false);
+  });
+});
+
+describe('isAbandonedQuestionCallError', () => {
+  const AGY_TIMEOUT = 'MCP tool call to server "nimbalyst" timed out after 3m0s: context deadline exceeded';
+
+  it('recognises the error agy reports when it stops waiting for a tool call', () => {
+    expect(isAbandonedQuestionCallError(AGY_TIMEOUT)).toBe(true);
+    expect(isAbandonedQuestionCallError('MCP tool call to server "nimbalyst" timed out after 10m0s')).toBe(true);
+  });
+
+  it('ignores answers, cancels and errors that only quote that text', () => {
+    expect(isAbandonedQuestionCallError(`Hook PreToolUse denied: ${AGY_TIMEOUT}`)).toBe(false);
+    expect(isAbandonedQuestionCallError(JSON.stringify({ answers: { q: AGY_TIMEOUT } }))).toBe(false);
+    expect(isAbandonedQuestionCallError(JSON.stringify({ cancelled: true }))).toBe(false);
+    expect(isAbandonedQuestionCallError('MCP error -32001: Request timed out')).toBe(false);
+    expect(isAbandonedQuestionCallError(undefined)).toBe(false);
   });
 });
 

@@ -172,3 +172,27 @@ export function isBackgroundedToolAck(resultText: unknown): boolean {
   if (trimmed.startsWith('{') || trimmed.startsWith('[')) return false;
   return BACKGROUNDED_TOOL_ACK.test(trimmed);
 }
+
+/**
+ * agy (`agy acp`, the Gemini provider) ends every MCP tool call after its
+ * `timeoutSeconds`, 3 minutes unless the server's own config entry raises it,
+ * and an ACP client has no such entry to set. It fails the call with:
+ *
+ *   MCP tool call to server "nimbalyst" timed out after 3m0s: context deadline exceeded
+ *
+ * Anchored to that wording, so a hook or tool error that merely quotes it does
+ * not match.
+ */
+const AGY_MCP_CALL_TIMEOUT = /^MCP tool call to server "[^"]*" timed out after /;
+
+/**
+ * Whether a question tool's error only says that agy stopped waiting for it.
+ *
+ * The user has decided nothing and the question is still a good one: the MCP
+ * handler leaves it answerable when the client walks away (see
+ * `interactivePromptAbandonment`), and an answer given later resumes the
+ * session with it. Like a backgrounded acknowledgement, this is not a result.
+ */
+export function isAbandonedQuestionCallError(resultText: unknown): boolean {
+  return typeof resultText === 'string' && AGY_MCP_CALL_TIMEOUT.test(resultText.trim());
+}

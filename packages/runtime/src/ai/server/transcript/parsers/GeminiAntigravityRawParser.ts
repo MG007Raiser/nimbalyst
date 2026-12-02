@@ -96,6 +96,11 @@ export class GeminiAntigravityRawParser implements IRawMessageParser {
         if (parsed.type === 'nimbalyst_tool_result') {
           return parseNimbalystToolResult(parsed);
         }
+        // Any other typed record is the host's bookkeeping, e.g. the
+        // `request_user_input_response` row written when the user answers a
+        // question card. agy sends the model's prose as ACP chunks, so a typed
+        // record is never something the model said.
+        return [];
       }
     }
 

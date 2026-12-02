@@ -17,6 +17,7 @@
 
 import { createHash } from 'node:crypto';
 import { persistInteractivePromptTerminalResult } from './askUserQuestionFallbackResolution';
+import { getSessionStateManager } from '@nimbalyst/runtime/ai/server/SessionStateManager';
 import { hasLiveInteractivePrompt } from '../../mcp/tools/interactivePromptLiveness';
 import { getQueuedPromptsStore } from '../RepositoryManager';
 
@@ -66,6 +67,20 @@ export async function queueAnswerUntilTurnEnds(args: {
 
 let publishQueue: ((sessionId: string) => Promise<void>) | undefined;
 
+/**
+ * Whether an answer with no live waiter has to wait for the running turn.
+ *
+ * Another live prompt always means a turn is running (NIM-7649). Gemini adds a
+ * second case: agy ends every MCP tool call after 3 minutes, tells the model
+ * the call timed out, and the model carries on. The card stays answerable, so
+ * the answer usually arrives while that turn is still working. Resuming would
+ * cut it off mid-task, so the answer is queued and sent when the turn ends.
+ */
+export function answerMustWaitForTurn(sessionId: string, provider: string | undefined): boolean {
+  if (hasLiveInteractivePrompt(sessionId)) return true;
+  return provider === 'antigravity-gemini-agent' && getSessionStateManager().isSessionActive(sessionId);
+}
+
 export function buildRequestUserInputResumeMessage(answers: Record<string, unknown>): string {
   return `[Resuming after the user submitted a PromptForUserInput form]\n\n${JSON.stringify({ answers }, null, 2)}`;
 }
@@ -96,11 +111,12 @@ export async function settleOrphanedRequestUserInput(args: {
     console.warn(`[SessionHandlers] No live waiter for PromptForUserInput on claude-code-cli; not auto-resuming: ${sessionId}`);
     return;
   }
-  // Another prompt is blocking the turn right now (the answer was for an older
-  // card). Resuming would abort that turn, since sendMessage replaces the
-  // running request; the answer is queued for when it ends (NIM-7649).
-  if (hasLiveInteractivePrompt(sessionId)) {
-    console.warn(`[SessionHandlers] PromptForUserInput ${promptId} has no live waiter but another prompt is live; queuing the answer: ${sessionId}`);
+  // A turn is running that this answer must not replace: another prompt is
+  // blocking it (the answer was for an older card, NIM-7649), or Gemini went on
+  // after agy timed the question out. sendMessage replaces the running request,
+  // so the answer is queued for when the turn ends.
+  if (answerMustWaitForTurn(sessionId, session.provider)) {
+    console.warn(`[SessionHandlers] PromptForUserInput ${promptId} has no live waiter and a turn is running; queuing the answer: ${sessionId}`);
     await queueAnswerUntilTurnEnds({ sessionId, promptId, message: buildRequestUserInputResumeMessage(answers), publish: publishQueue })
       .catch((err) => console.error(`[SessionHandlers] Failed to queue the PromptForUserInput answer for ${promptId}: ${err}`));
     return;

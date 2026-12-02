@@ -15,8 +15,7 @@ import {
 import { deliverCodexQuestionAnswer } from "../codexQuestionDelivery";
 import { hasPersistedTerminalResult } from "../questionTerminalResultLookup";
 import { sessionFallbackMayCarryAnswer } from "../../../mcp/tools/interactivePromptFallback";
-import { hasLiveInteractivePrompt } from "../../../mcp/tools/interactivePromptLiveness";
-import { queueAnswerUntilTurnEnds } from "../requestUserInputOrphanedAnswer";
+import { answerMustWaitForTurn, queueAnswerUntilTurnEnds } from "../requestUserInputOrphanedAnswer";
 import type { AIServiceContext } from "./AIServiceContext";
 
 export function registerAskUserQuestionAnswerHandler(
@@ -231,13 +230,14 @@ export function registerAskUserQuestionAnswerHandler(
           .join("\n");
         const resumeMessage = `[Resuming after answering a question]\n\n${answerText}`;
 
-        // Another prompt is blocking the turn right now; resuming would abort
-        // it (sendMessage replaces the running request). The answer is already
-        // this card's terminal result above, and reaches the agent through the
-        // prompt queue when the turn ends (NIM-7649).
-        if (hasLiveInteractivePrompt(resolvedSessionId)) {
+        // A turn is running that this answer must not replace (see
+        // answerMustWaitForTurn); resuming would abort it, since sendMessage
+        // replaces the running request. The answer is already this card's
+        // terminal result above, and reaches the agent through the prompt
+        // queue when the turn ends (NIM-7649).
+        if (answerMustWaitForTurn(resolvedSessionId, session.provider)) {
           logger.main.info(
-            `[AIService] AskUserQuestion ${questionId} has no live handler but another prompt is live; queuing the answer: ${resolvedSessionId}`
+            `[AIService] AskUserQuestion ${questionId} has no live handler and a turn is running; queuing the answer: ${resolvedSessionId}`
           );
           try {
             await queueAnswerUntilTurnEnds({
