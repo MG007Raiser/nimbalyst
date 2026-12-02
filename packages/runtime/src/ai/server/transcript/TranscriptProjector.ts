@@ -304,8 +304,10 @@ function projectEvent(
       // transcripts persisted before the parser learned to drop it.
       // The same holds when agy (Gemini) gives up on a question after its
       // 3-minute tool-call limit: its timeout error is not the user's answer,
-      // and shown as an error it closed the card with nothing to click.
+      // and shown as an error it closed the card with nothing to click. Only
+      // agy reports an abandoned call this way, so other providers keep it.
       const isAbandonedQuestion =
+        event.provider === 'antigravity-gemini-agent' &&
         isQuestionTool(p.toolName) && p.isError === true && isAbandonedQuestionCallError(p.result);
       const isStrandedPromptAck =
         isAbandonedQuestion ||

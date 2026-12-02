@@ -34,10 +34,15 @@ let resumeSession: ResumeSessionWithAnswer | null = null;
 export function configureRequestUserInputResume(
   value: ResumeSessionWithAnswer,
   publish?: (sessionId: string) => Promise<void>,
+  drive?: DriveQueuedAnswer,
 ): void {
   resumeSession = value;
   publishQueue = publish;
+  driveQueue = drive;
 }
+
+/** Asks the queue driver to send what is pending now, or as soon as the turn ends. */
+export type DriveQueuedAnswer = (sessionId: string, workspacePath: string) => Promise<unknown>;
 
 /**
  * Same payload the live tool result carries, so the agent reads the answers
@@ -48,14 +53,21 @@ export function configureRequestUserInputResume(
  * Resuming now would replace that turn (sendMessage aborts the running
  * request), so the answer goes through the prompt queue and is sent when the
  * turn ends. The id is derived from the card, so a repeat cannot queue it twice.
+ *
+ * The turn can end while the answer is being saved: its own end-of-turn queue
+ * check then finds nothing and the driver disarms. So the answer asks for a
+ * drive itself once it is saved. The driver sends it now if the session is
+ * idle, and otherwise arms a wake-up for when the turn ends.
  */
 export async function queueAnswerUntilTurnEnds(args: {
   sessionId: string;
   promptId: string;
   message: string;
+  workspacePath?: string;
   publish?: (sessionId: string) => Promise<void>;
+  drive?: DriveQueuedAnswer;
 }): Promise<void> {
-  const { sessionId, promptId, message, publish } = args;
+  const { sessionId, promptId, message, workspacePath, publish, drive } = args;
   const id = `answer-${createHash('sha256').update(JSON.stringify([sessionId, promptId])).digest('hex')}`;
   const queue = getQueuedPromptsStore();
   if (!(await queue.get(id))) {
@@ -63,9 +75,14 @@ export async function queueAnswerUntilTurnEnds(args: {
     await queue.create({ id, sessionId, prompt: message, documentContext: { promptOrigin: 'interactive-question' } });
   }
   await publish?.(sessionId);
+  if (drive && workspacePath) {
+    void drive(sessionId, workspacePath).catch((err) =>
+      console.error(`[SessionHandlers] Failed to drive the queued answer for ${promptId}: ${err}`));
+  }
 }
 
 let publishQueue: ((sessionId: string) => Promise<void>) | undefined;
+let driveQueue: DriveQueuedAnswer | undefined;
 
 /**
  * Whether an answer with no live waiter has to wait for the running turn.
@@ -117,7 +134,14 @@ export async function settleOrphanedRequestUserInput(args: {
   // so the answer is queued for when the turn ends.
   if (answerMustWaitForTurn(sessionId, session.provider)) {
     console.warn(`[SessionHandlers] PromptForUserInput ${promptId} has no live waiter and a turn is running; queuing the answer: ${sessionId}`);
-    await queueAnswerUntilTurnEnds({ sessionId, promptId, message: buildRequestUserInputResumeMessage(answers), publish: publishQueue })
+    await queueAnswerUntilTurnEnds({
+      sessionId,
+      promptId,
+      message: buildRequestUserInputResumeMessage(answers),
+      workspacePath: session.workspacePath,
+      publish: publishQueue,
+      drive: driveQueue,
+    })
       .catch((err) => console.error(`[SessionHandlers] Failed to queue the PromptForUserInput answer for ${promptId}: ${err}`));
     return;
   }

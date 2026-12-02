@@ -22,6 +22,8 @@ const h = vi.hoisted(() => {
     providerInstance: undefined as undefined | { rejectAskUserQuestion: (...a: unknown[]) => void; abort: () => void },
     queued: new Map<string, { id: string; sessionId: string; prompt: string; documentContext?: unknown }>(),
     runningTurns: new Set<string>(),
+    /** What the queue held each time a drive was requested. */
+    drives: [] as Array<{ sessionId: string; workspacePath: string; queued: number }>,
   };
 });
 
@@ -82,6 +84,7 @@ beforeEach(() => {
   h.rows.length = 0;
   h.queued.clear();
   h.runningTurns.clear();
+  h.drives.length = 0;
   h.provider = 'claude-code';
   h.providerInstance = undefined;
   h.ipcMain.removeAllListeners();
@@ -190,6 +193,32 @@ describe('a Gemini answer given after agy stopped waiting', () => {
     expect([...h.queued.values()].map((row) => row.prompt)).toEqual([
       expect.stringContaining('"ok"'),
       expect.stringMatching(/^\[Resuming after answering a question\]\s+Q: stale$/),
+    ]);
+  });
+
+  it('asks the queue to deliver each answer after saving it', async () => {
+    // The turn can end while the answer is being saved. Its own end-of-turn
+    // queue check then finds nothing, and without a drive request of its own
+    // the saved answer would sit in the queue with its card already closed.
+    h.runningTurns.add(sid);
+    const drive = (sessionId: string, workspacePath: string) => {
+      h.drives.push({ sessionId, workspacePath, queued: h.queued.size });
+      return Promise.resolve({ kind: 'deferred' });
+    };
+    configureRequestUserInputResume(vi.fn(async () => undefined), undefined, drive);
+    registerAskUserQuestionAnswerHandler({
+      sendMessageHandler: vi.fn(),
+      publishQueueStateToSync: vi.fn(async () => undefined),
+      driveQueuedPrompts: drive,
+    } as any);
+
+    expect(await respondToForm('call_form')).toMatchObject({ success: true });
+    expect(await h.handlers.get('claude-code:answer-question')!({}, { questionId: 'call_question', answers: { Q: 'late' }, sessionId: sid }))
+      .toEqual({ success: true });
+
+    expect(h.drives).toEqual([
+      { sessionId: sid, workspacePath: '/ws', queued: 1 },
+      { sessionId: sid, workspacePath: '/ws', queued: 2 },
     ]);
   });
 
