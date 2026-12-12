@@ -261,6 +261,7 @@ describe('OpenAICodexProvider', () => {
   it('leads the Codex roster with the GPT-6 models and keeps them out of the ACP roster', async () => {
     const expectedCodexModelIds = [
       'gpt-6.2-sol',
+      'gpt-6.3-astra',
       'gpt-6.2-astra',
       'gpt-6.1-sol',
       'gpt-6.1-terra',
@@ -420,7 +421,7 @@ describe('OpenAICodexProvider', () => {
         provider: 'openai-codex',
       }),
     ]));
-    expect(models).toHaveLength(13);
+    expect(models).toHaveLength(14);
   });
 
   it('preserves CLI auth when initialized without an API key', async () => {

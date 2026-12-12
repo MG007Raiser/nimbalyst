@@ -10,9 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 <!-- New features go here -->
+- GPT-6.3 Astra is available in Codex and OpenAI sessions for accounts with access.
 
 ### Changed
 <!-- Changes to existing functionality go here -->
+- The bundled Codex is updated to 0.177.1, which GPT-6.3 Astra needs when you are signed in with ChatGPT.
 
 ### Fixed
 <!-- Bug fixes go here -->

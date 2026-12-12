@@ -82,6 +82,7 @@ describe('per-model effort ceilings', () => {
   it.each([
     ['gpt-6-astra', 'ultra'],
     ['gpt-6.2-sol', 'ultra'],
+    ['gpt-6.3-astra', 'ultra'],
     ['gpt-6.2-astra', 'ultra'],
     ['gpt-6.1-sol', 'ultra'],
     ['gpt-6.1-terra', 'ultra'],
@@ -102,6 +103,12 @@ describe('per-model effort ceilings', () => {
   it('resolves the ceiling from a provider-prefixed id', () => {
     expect(clampEffortLevel('ultra', 'openai-codex:gpt-6-astra')).toBe('ultra');
     expect(clampEffortLevel('max', 'openai-codex:gpt-5.4')).toBe('xhigh');
+  });
+
+  it('keeps a direct OpenAI API id off the Codex ceiling of the same model name', () => {
+    expect(clampEffortLevel('ultra', 'gpt-6.3-astra')).toBe('ultra');
+    expect(clampEffortLevel('ultra', 'openai-codex:gpt-6.3-astra')).toBe('ultra');
+    expect(clampEffortLevel('ultra', 'openai:gpt-6.3-astra')).toBe('max');
   });
 
   it('clamps an unrecognized codex model to xhigh', () => {

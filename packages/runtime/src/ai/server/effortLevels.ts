@@ -36,6 +36,7 @@ const EFFORT_RANK: Record<EffortLevel, number> = {
  * ceiling is rejected by codex, so callers clamp rather than pass through.
  */
 const CODEX_EFFORT_CEILINGS: Readonly<Record<string, EffortLevel>> = {
+  'gpt-6.3-astra': 'ultra',
   'gpt-6.2-sol': 'ultra',
   'gpt-6.2-astra': 'ultra',
   'gpt-6-astra': 'ultra',
@@ -94,7 +95,9 @@ export function resolveEffortCeiling(modelId?: string): EffortLevel {
     return DEFAULT_EFFORT_CEILING;
   }
   const raw = stripProviderPrefix(modelId);
-  if (modelId.toLowerCase().startsWith('openai-codex') || raw in CODEX_EFFORT_CEILINGS) {
+  // A direct-API id such as `openai:gpt-6.3-astra` shares its name with a Codex
+  // model but not its levels, so only Codex ids and bare ids use the catalog.
+  if (modelId.toLowerCase().startsWith('openai-codex') || (!modelId.includes(':') && raw in CODEX_EFFORT_CEILINGS)) {
     return resolveCodexEffortCeiling(modelId);
   }
   if (modelId.toLowerCase().startsWith('antigravity-gemini-agent:') || raw.startsWith('gemini-')) {
