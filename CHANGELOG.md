@@ -37,6 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 <!-- Bug fixes go here -->
 - Windows: packaging links hoisted extra resources with a junction, so the build no longer needs symlink privileges
+- When an update fails, the "download the latest version manually" link opens this fork's releases page, so a manual reinstall no longer replaces the fork build with the upstream app
 
 ### Removed
 <!-- Removed features go here -->
