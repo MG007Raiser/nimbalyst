@@ -24,8 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 <!-- New features go here -->
-- Dictation on Windows and Linux without an OpenAI key: install the open-source Handy app and its offline transcriber becomes a speech engine in Settings > Dictation (Auto picks it before OpenAI). Pick one of the models downloaded inside Handy, or point the setting at an unusual install location. Words arrive once you stop talking; audio never leaves the machine
-- While dictating, a status row above the agent input shows "Listening..." and then "Transcribing..." with an elapsed counter, and the microphone button shows the same states, so you can see the microphone is still on
+- Dictation on Windows and Linux without an OpenAI key: install the open-source Handy app and its offline transcriber becomes a speech engine in Settings > Dictation (Auto picks it before OpenAI). Pick one of the models downloaded inside Handy, or point the setting at an unusual install location. Your words are recorded while you dictate and the text appears after you stop dictation, once Handy has transcribed it; audio never leaves the machine
+- While dictating, a status row above the agent input shows "Listening..." and then "Transcribing..." with an elapsed counter, and the microphone button shows the same states, so you can tell recording from transcribing
 - Dictate answers to the assistant's questions: the microphone button also sits beside the "Other" answer box of question cards (AskUserQuestion, PromptForUserInput and interactive prompts)
 
 ### Changed
