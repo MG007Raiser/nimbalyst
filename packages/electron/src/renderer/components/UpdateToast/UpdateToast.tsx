@@ -209,7 +209,7 @@ export function UpdateToast(): React.ReactElement | null {
               <div className="update-toast-subtitle text-xs text-[var(--nim-text-muted)] leading-normal mb-1" data-testid="error-message">{errorMessage}</div>
               <div className="text-xs text-[var(--nim-text-muted)] leading-normal mb-4">
                 You can <a
-                  href="https://nimbalyst.com/download"
+                  href="https://github.com/MG007Raiser/nimbalyst/releases/latest"
                   target="_blank"
                   rel="noopener noreferrer"
                   className="text-[var(--nim-primary)] hover:underline cursor-pointer"
