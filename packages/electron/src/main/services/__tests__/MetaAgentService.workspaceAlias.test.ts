@@ -95,6 +95,9 @@ vi.mock('../../utils/store', () => ({
   setWorkspaceTrusted: vi.fn(),
 }));
 vi.mock('../../utils/timestampUtils', () => ({ toMillis: (v: unknown) => v }));
+// MetaAgentService reads the model catalog only for list_models and spawn-by-name;
+// loaded for real it pulls in every provider behind the mocked `ai/server/types`.
+vi.mock('../ai/agentModelCatalog', () => ({ listModelsForAgent: vi.fn(), loadAgentModelCatalog: vi.fn() }));
 /** Worktree rows the service is allowed to find, keyed by id. */
 const worktreeRows = new Map<string, any>();
 const createdWorktrees: Array<{ projectPath: string; name: string }> = [];
@@ -148,7 +151,6 @@ vi.mock('./ai/AIService', () => ({ AIService: class {} }));
 vi.mock('../../mcp/metaAgentServer', () => ({ setMetaAgentToolFns: vi.fn() }));
 vi.mock('../metaAgentNotificationSignature', () => ({ computeNotificationSignature: vi.fn() }));
 vi.mock('../metaAgentMessageText', () => ({
-  coalesceAcpMessageChunks: <T,>(messages: T[]) => messages,
   extractMessageText: vi.fn(),
   extractUserPrompts: vi.fn(),
 }));

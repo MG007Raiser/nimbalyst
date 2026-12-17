@@ -92,6 +92,7 @@ export const BUILTIN_FILE_CHANGE_FIDELITY: Readonly<Record<AIProviderType, FileC
     claude: 'none',
     openai: 'none',
     lmstudio: 'none',
+    'openai-compatible': 'none',
 
     // The Agent SDK surfaces Edit/Write/MultiEdit tool calls with the path in
     // their arguments, but no post-hoc authoritative change list.
@@ -130,10 +131,16 @@ export const BUILTIN_FILE_CHANGE_FIDELITY: Readonly<Record<AIProviderType, FileC
     // typed `deleteToolCall` reports removals with the file's `prevContent`.
     'cursor-agent': 'structured',
 
-    // Runs through `agy acp` via the shared ACP protocol, with pre/post write
-    // hooks (`onBeforeFileWrite` / `onTurnFilesEdited`) and tool-call locations,
-    // matching `openai-codex-acp`. Shell-driven deletes/moves remain the
-    // watcher's job, so fidelity stays `'tool-args'`.
+    // Nimbalyst performs Gemini's writes itself, so `GeminiAntigravityProvider`
+    // emits a pre-edit baseline read microseconds before the write — a better
+    // baseline than any `'structured'` provider's. It still declares
+    // `'tool-args'`, and the distinction matters: Gemini's toolset is
+    // `read_file`, `list_files`, `search_files`, `write_file`, `run_command`.
+    // There is no delete and no move, so every removal is an opaque `rm` inside
+    // `run_command`. `'structured'` would switch the watcher off and make those
+    // removals — and anything a build step touches — silently disappear from
+    // the sidebar. Identical reasoning to `grok-build` above; the snapshots are
+    // additive on top, not a substitute for the watcher.
     'antigravity-gemini-agent': 'tool-args',
   });
 
@@ -151,6 +158,7 @@ export const PROVIDER_EDIT_TOOL_NAMES: Readonly<Record<AIProviderType, readonly 
     claude: Object.freeze([]),
     openai: Object.freeze([]),
     lmstudio: Object.freeze([]),
+    'openai-compatible': Object.freeze([]),
 
     // Claude Code's pre-edit baseline comes from the SDK's own hooks, not from
     // this table.
@@ -174,9 +182,12 @@ export const PROVIDER_EDIT_TOOL_NAMES: Readonly<Record<AIProviderType, readonly 
     // result, so it needs no disk-snapshot tag.
     'cursor-agent': Object.freeze([]),
 
-    'antigravity-gemini-agent': Object.freeze([
-      'Edit', 'Write', 'ApplyPatch', 'edit', 'write', 'apply_patch', 'edit_file', 'write_file',
-    ]),
+    // Empty on purpose despite `write_file` being a real edit tool. This table
+    // drives a disk-read snapshot taken when the tool call is *announced*;
+    // Gemini instead emits `pre_edit_snapshot` with `authoritative: true` from
+    // inside its write path, which is strictly better and would collide with a
+    // tag written from here for the same toolUseId.
+    'antigravity-gemini-agent': Object.freeze([]),
   });
 
 /**

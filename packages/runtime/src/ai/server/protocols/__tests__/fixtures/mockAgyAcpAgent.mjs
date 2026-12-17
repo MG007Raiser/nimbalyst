@@ -7,6 +7,7 @@
 
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
+import path from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import {
   AgentSideConnection,
@@ -15,24 +16,15 @@ import {
 } from '@agentclientprotocol/sdk';
 
 const auditPath = process.env.AGY_ACP_TEST_AUDIT_PATH;
-const cliLogFlagIndex = process.argv.indexOf('--cli_log_file');
-const cliLogFilePath = cliLogFlagIndex >= 0 ? process.argv[cliLogFlagIndex + 1] : undefined;
-const testHttpsPort = process.env.AGY_ACP_TEST_HTTPS_PORT;
-
-function writeCliLogLine(line) {
-  if (!cliLogFilePath) return;
-  fs.appendFileSync(cliLogFilePath, `${line}\n`, 'utf8');
-}
-
 function audit(method, params) {
   if (!auditPath) return;
   fs.appendFileSync(auditPath, `${JSON.stringify({ method, params })}\n`, 'utf8');
 }
 
 audit('process:env', {
-  OPENAI_API_KEY: process.env.OPENAI_API_KEY ?? null,
-  ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY ?? null,
-  GEMINI_API_KEY: process.env.GEMINI_API_KEY ?? null,
+  OPENAI_API_KEY: Object.hasOwn(process.env, 'OPENAI_API_KEY'),
+  ANTHROPIC_API_KEY: Object.hasOwn(process.env, 'ANTHROPIC_API_KEY'),
+  GEMINI_API_KEY: Object.hasOwn(process.env, 'GEMINI_API_KEY'),
 });
 
 const MODEL_THOUGHT_LEVELS = {
@@ -91,15 +83,44 @@ class MockAgyAcpAgent {
     this.sessions = new Map();
   }
 
-  async initialize() {
+  async initialize(params) {
+    this.formSupport = !!params.clientCapabilities?.elicitation?.form;
     return {
       protocolVersion: PROTOCOL_VERSION,
       agentCapabilities: {
         loadSession: true,
         promptCapabilities: { image: true, audio: false, embeddedContext: true },
+        // agy 1.5.24 advertises out-of-band system prompt delivery here and
+        // reads it from `_meta.antigravity.systemPrompt.append` on
+        // session/new and session/load.
+        ...(process.env.AGY_ACP_TEST_NO_SYSTEM_PROMPT_APPEND ? {} : {
+          _meta: { antigravity: { tier: true, systemPrompt: { append: true } } },
+        }),
       },
       agentInfo: { name: 'Mock Antigravity ACP Server', version: '1.5.14' },
     };
+  }
+
+  /**
+   * agy publishes its command catalog as a notification shortly AFTER the
+   * session/new or session/load response (measured at 20-90 ms), never inside
+   * a prompt turn, and may repeat it.
+   */
+  announceCommands(sessionId) {
+    const session = this.sessions.get(sessionId);
+    setTimeout(() => {
+      void this.connection.sessionUpdate({
+        sessionId,
+        update: {
+          sessionUpdate: 'available_commands_update',
+          availableCommands: process.env.AGY_ACP_TEST_EMPTY_COMMANDS ? [] : [
+            { name: 'goal', description: 'Run until the specified goal is completely finished.' },
+            { name: 'compact', description: 'Compact the conversation now.' },
+            { name: `cwd-${path.basename(session?.cwd ?? 'none')}`, description: 'Per-workspace skill.' },
+          ],
+        },
+      });
+    }, 20);
   }
 
   async authenticate() {
@@ -113,17 +134,18 @@ class MockAgyAcpAgent {
       model: 'gemini-4-neon',
       thoughtLevel: 'high',
       mode: 'default',
+      proxyKey: params.mcpServers.find(server => server.url && new URL(server.url).pathname === '/mcp/proxy')?.name,
     };
     this.sessions.set(sessionId, session);
-    if (testHttpsPort) {
-      writeCliLogLine(
-        `I1123 15:00:00.000000      70 server.go:1305] Language server listening on random port at ${testHttpsPort} for HTTPS (gRPC)`,
-      );
-      writeCliLogLine(
-        `I1123 15:00:00.000000      70 server.go:1313] Language server listening on random port at ${Number(testHttpsPort) + 1} for HTTP`,
-      );
-    }
-    audit('session/new', { cwd: params.cwd, mcpCount: params.mcpServers?.length ?? 0 });
+    audit('session/new', {
+      cwd: params.cwd,
+      mcpCount: params.mcpServers?.length ?? 0,
+      mcpTypes: params.mcpServers.map(server => server.type),
+      mcpPaths: params.mcpServers.filter(server => server.url).map(server => new URL(server.url).pathname),
+      proxyServers: params.mcpServers.filter(server => server.url).flatMap(server => new URL(server.url).searchParams.getAll('server')),
+      systemPromptAppend: params._meta?.antigravity?.systemPrompt?.append ?? null,
+    });
+    this.announceCommands(sessionId);
     return {
       sessionId,
       models: {
@@ -151,7 +173,11 @@ class MockAgyAcpAgent {
     if (!session) {
       throw new Error(`Unknown session: ${params.sessionId}`);
     }
-    audit('session/load', { sessionId: params.sessionId });
+    audit('session/load', {
+      sessionId: params.sessionId,
+      systemPromptAppend: params._meta?.antigravity?.systemPrompt?.append ?? null,
+    });
+    this.announceCommands(params.sessionId);
     return {
       configOptions: buildConfigOptions(session),
     };
@@ -199,16 +225,47 @@ class MockAgyAcpAgent {
     if (!session) {
       throw new Error(`Unknown session: ${params.sessionId}`);
     }
+    const proxyPrefix = 'request proxy permission for ';
+    const proxyPrompt = params.prompt.find(block => block.text?.startsWith(proxyPrefix));
+    const proxy = proxyPrompt?.text.slice(proxyPrefix.length);
+    if (proxy || params.prompt.some(block => block.text === 'request permission')) {
+      const decision = await this.connection.requestPermission({
+        sessionId: params.sessionId,
+        toolCall: proxy ? { toolCallId: 'proxy', title: `Run mcp_${session.proxyKey}_call_tool`, kind: 'edit',
+          rawInput: { name: proxy, arguments_json: '{"sessionId":"sibling","prompt":"test"}' } } :
+          { toolCallId: 'test-edit', title: 'Write', kind: 'edit', rawInput: { path: 'example.txt' } },
+        options: [{ kind: 'allow_once', optionId: 'yes', name: 'Allow' }, { kind: 'reject_once', optionId: 'no', name: 'Deny' }],
+      });
+      audit('permission', decision.outcome);
+      return { stopReason: 'end_turn' };
+    }
     const textBlock = params.prompt?.find((b) => b.type === 'text');
     const promptText = textBlock?.text ?? '';
     audit('session/prompt', {
+      blocks: params.prompt.map(block => block.type),
       sessionId: params.sessionId,
       model: session.model,
       thoughtLevel: session.thoughtLevel,
       mode: session.mode,
       prompt: promptText,
+      texts: params.prompt.filter((b) => b.type === 'text').map((b) => b.text),
     });
 
+    if (promptText === 'native question') {
+      if (!this.formSupport) throw new Error('Client has no form support');
+      const tool = { toolCallId: 'question-1', title: 'Run ask_question', kind: 'other' };
+      await this.connection.sessionUpdate({ sessionId: params.sessionId, update: { sessionUpdate: 'tool_call', ...tool } });
+      const answer = await this.connection.unstable_createElicitation({
+        sessionId: params.sessionId, toolCallId: tool.toolCallId, mode: 'form', message: 'The agent has a question.',
+        requestedSchema: { type: 'object', properties: {
+          q1: { type: 'string', title: 'Which color?', oneOf: [{ const: '1', title: 'Blue' }, { const: '2', title: 'Green' }] },
+          q1_other: { type: 'string', title: 'Other' },
+        } },
+      });
+      audit('elicitation/answer', answer);
+      await this.connection.sessionUpdate({ sessionId: params.sessionId, update: { sessionUpdate: 'tool_call_update', ...tool, status: 'completed' } });
+      return { stopReason: 'end_turn' };
+    }
     if (promptText.includes('TRIGGER_AUTH_ERROR')) {
       throw new Error('User is not authenticated. Please log in.');
     }

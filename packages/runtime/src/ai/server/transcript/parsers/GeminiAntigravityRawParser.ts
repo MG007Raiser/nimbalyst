@@ -1,127 +1,133 @@
 /**
  * Canonical-event parser for `antigravity-gemini-agent`.
  *
- * Handles both raw shapes that coexist under `antigravity-gemini-agent`:
+ * Its raw log is not a vendor wire format. The language server streams nothing
+ * and reports no events; the host's own tool loop decides what happened, so the
+ * rows are Nimbalyst's own minimal record of a turn:
  *
- * 1. **ACP rows** (current transport via `agy acp` + shared `CodexACPProtocol`):
- *    JSON envelopes `{ type: 'session/update' | 'session/request_permission' | 'session/request_permission_preview', ... }`
- *    and Nimbalyst interactive permission rows (`nimbalyst_tool_use` / `nimbalyst_tool_result`).
- *    Delegated to `CodexACPRawParser({ thoughtAsThinking: true })` so
- *    `agent_thought_chunk` renders as collapsed-by-default thinking.
+ *   direction 'input',  metadata.role 'user'      -> plain prompt text
+ *   direction 'output', metadata.role 'assistant' -> plain answer text
+ *   direction 'output', metadata.role 'tool'      -> {"name","args","result"}
  *
- * 2. **Legacy Connect-RPC / extension rows** (preserved for historical sessions):
- *    - direction 'input',  metadata.role 'user'      -> plain prompt text
- *    - direction 'output', metadata.role 'assistant' -> plain answer text
- *    - direction 'output', metadata.role 'tool'      -> {"name","args","result"}
+ * Until this parser existed, Gemini sessions fell through to
+ * `ClaudeCodeRawParser` — where the text rows happened to work via its
+ * not-JSON fallbacks, but a tool row parsed as JSON, matched none of the
+ * Claude SDK shapes, and produced *nothing*. Tool calls were simply absent from
+ * a reloaded Gemini transcript. That was invisible while Gemini could not track
+ * files; it is not acceptable now that it can.
+ *
+ * A tool row is self-contained: one row carries the call and its result
+ * together, so this parser emits `tool_call_started` and `tool_call_completed`
+ * as a pair from a single message. That differs from every streaming agent,
+ * where the two arrive separately.
+ *
+ * The shape is deliberately unchanged from the years this provider shipped as
+ * an extension, so rows written back then parse identically to ones written
+ * now. The one addition is `metadata.toolUseId`; rows predating it fall back to
+ * a synthetic id derived from the row, which is stable across reloads because
+ * the row id is.
  */
 
+import { geminiMcpResult, geminiMcpCall } from "../geminiMcpTool";
+import { parseGitCommitProposalResponse, parseQuestionResponse, parseNimbalystToolResult, parseNimbalystToolUse } from './interactivePromptRows';
 import type { RawMessage } from '../TranscriptTransformer';
+import type { UserMessagePayload } from '../types';
 import type {
   IRawMessageParser,
   ParseContext,
   CanonicalEventDescriptor,
 } from './IRawMessageParser';
-import { CodexACPRawParser } from './CodexACPRawParser';
 
-/** Tool argument keys that name a file, in the legacy Gemini toolset's spelling. */
+/** Tool argument keys that name a file, in the Gemini toolset's spelling. */
 const FILE_PATH_KEYS = ['path', 'file_path'] as const;
 
-const ACP_ENVELOPE_TYPES = new Set([
-  'session/update',
-  'session/request_permission',
-  'session/request_permission_preview',
-]);
-
 export class GeminiAntigravityRawParser implements IRawMessageParser {
-  private readonly acpParser = new CodexACPRawParser({ thoughtAsThinking: true });
-
   async parseMessage(
     msg: RawMessage,
     context: ParseContext,
   ): Promise<CanonicalEventDescriptor[]> {
     if (msg.hidden) return [];
-    return msg.direction === 'input'
-      ? this.parseInput(msg)
-      : this.parseOutput(msg, context);
+    // Host-owned requests and answers also arrive between ACP updates.
+    if (!msg.metadata?.role && (msg.source === 'mcp' || msg.source === 'nimbalyst')) {
+      let record;
+      try { record = JSON.parse(msg.content); } catch { /* plain chat text */ }
+      if (record?.type === 'git_commit_proposal' && typeof record.proposalId === 'string') {
+        return parseNimbalystToolUse({
+          id: record.proposalId, name: 'developer_git_commit_proposal', input: record,
+        }, msg, context);
+      }
+      if (record?.type === 'git_commit_proposal_response' && typeof record.proposalId === 'string') {
+        return parseGitCommitProposalResponse(record, context);
+      }
+      if ((record?.type === 'request_user_input_response' && typeof record.promptId === 'string')
+          || (record?.type === 'ask_user_question_response' && typeof record.questionId === 'string')) {
+        return parseQuestionResponse(record, context);
+      }
+    }
+    if (msg.direction === 'input') return this.parseInput(msg);
+    if (!msg.metadata?.role && msg.content.includes('nimbalyst_tool_')) {
+      let record: Record<string, unknown> | null = null;
+      try {
+        record = JSON.parse(msg.content);
+      } catch {
+        // An untagged historical text row can mention a tool record.
+      }
+      if (record?.type === 'nimbalyst_tool_use') return parseNimbalystToolUse(record, msg, context);
+      if (record?.type === 'nimbalyst_tool_result') return parseNimbalystToolResult(record);
+    }
+    return this.parseOutput(msg);
   }
 
   private parseInput(msg: RawMessage): CanonicalEventDescriptor[] {
     const text = String(msg.content ?? '').trim();
-    if (!text) return [];
-
-    if (
-      msg.metadata?.promptType === 'system_reminder'
-      || /<SYSTEM_REMINDER>[\s\S]*<\/SYSTEM_REMINDER>/.test(text)
-    ) {
-      const reminderKind = typeof msg.metadata?.reminderKind === 'string'
-        ? msg.metadata.reminderKind
-        : undefined;
-      return [{
-        type: 'system_message',
-        text,
-        systemType: 'status',
-        reminderKind,
-        createdAt: msg.createdAt,
-      }];
-    }
-
+    const attachments = Array.isArray(msg.metadata?.attachments) && msg.metadata.attachments.length > 0
+      ? (msg.metadata.attachments as UserMessagePayload['attachments'])
+      : undefined;
+    if (!text && !attachments) return [];
     return [{
       type: 'user_message',
       text,
       mode: (msg.metadata?.mode as 'agent' | 'planning' | undefined) ?? 'agent',
-      ...(msg.metadata?.attachments ? { attachments: msg.metadata.attachments as any } : {}),
+      ...(attachments ? { attachments } : {}),
       createdAt: msg.createdAt,
     }];
   }
 
-  private async parseOutput(
-    msg: RawMessage,
-    context: ParseContext,
-  ): Promise<CanonicalEventDescriptor[]> {
+  private parseOutput(msg: RawMessage): CanonicalEventDescriptor[] {
     if (msg.metadata?.role === 'tool') {
-      return this.parseLegacyToolRow(msg);
+      return this.parseToolRow(msg);
     }
 
-    // Legacy assistant rows explicitly carry `metadata.role === 'assistant'`
-    // and must be kept verbatim even if the prose happens to be valid JSON.
-    if (msg.metadata?.role !== 'assistant') {
-      const parsed = tryParseObject(msg.content);
-      if (parsed && typeof parsed.type === 'string') {
-        if (ACP_ENVELOPE_TYPES.has(parsed.type)) {
-          return this.acpParser.parseMessage(msg, context);
-        }
-        if (parsed.type === 'nimbalyst_tool_use') {
-          return parseNimbalystToolUse(parsed, msg, context);
-        }
-        if (parsed.type === 'nimbalyst_tool_result') {
-          return parseNimbalystToolResult(parsed);
-        }
-        // Any other typed record is the host's bookkeeping, e.g. the
-        // `request_user_input_response` row written when the user answers a
-        // question card. agy sends the model's prose as ACP chunks, so a typed
-        // record is never something the model said.
-        return [];
-      }
-    }
-
+    // Assistant text is stored verbatim, not wrapped. A row whose role says
+    // 'assistant' is trusted as text even if the model's answer happens to be
+    // valid JSON — parsing it would turn an answer that discusses JSON into a
+    // silently dropped message.
     const text = String(msg.content ?? '').trim();
     return text ? [{ type: 'assistant_message', text, createdAt: msg.createdAt }] : [];
   }
 
-  private parseLegacyToolRow(msg: RawMessage): CanonicalEventDescriptor[] {
+  private parseToolRow(msg: RawMessage): CanonicalEventDescriptor[] {
     let row: { name?: unknown; args?: unknown; result?: unknown };
     try {
       row = JSON.parse(msg.content) as typeof row;
     } catch {
+      // A tool row that is not JSON is corrupt rather than textual. Emitting it
+      // as an assistant message would put raw tool output in the conversation.
       return [];
     }
-    const toolName = typeof row.name === 'string' && row.name ? row.name : 'unknown';
-    const args = (row.args && typeof row.args === 'object' ? row.args : {}) as Record<string, unknown>;
+    const { name: toolName, args } = geminiMcpCall(
+      typeof row.name === 'string' && row.name ? row.name : 'unknown',
+      (row.args && typeof row.args === 'object' ? row.args : {}) as Record<string, unknown>,
+    );
     const providerToolCallId = typeof msg.metadata?.toolUseId === 'string'
       ? msg.metadata.toolUseId
       : `gemini-tool-${msg.id}`;
 
-    const resultText = typeof row.result === 'string' ? row.result : safeStringify(row.result);
+    const normalized = geminiMcpResult(toolName, row.result);
+    const resultText = normalized ?? (typeof row.result === 'string' ? row.result : safeStringify(row.result));
+    // The tool loop reports failures as text, not as a status: an unavailable
+    // tool and a failed write both come back as a JSON body carrying `isError`.
+    // Anything else is a success, including an empty result.
     const isError = looksLikeErrorResult(row.result);
 
     return [
@@ -145,62 +151,11 @@ export class GeminiAntigravityRawParser implements IRawMessageParser {
   }
 }
 
-async function parseNimbalystToolUse(
-  record: Record<string, unknown>,
-  msg: RawMessage,
-  context: ParseContext,
-): Promise<CanonicalEventDescriptor[]> {
-  const id = typeof record.id === 'string' ? record.id : null;
-  if (id) {
-    if (context.hasToolCall?.(id)) return [];
-    if (context.findByProviderToolCallId && await context.findByProviderToolCallId(id)) return [];
-  }
-
-  const args = record.input;
-  return [{
-    type: 'tool_call_started',
-    toolName: typeof record.name === 'string' ? record.name : 'unknown',
-    toolDisplayName: typeof record.name === 'string' ? record.name : 'unknown',
-    arguments: (args && typeof args === 'object' ? args : {}) as Record<string, unknown>,
-    providerToolCallId: id,
-    createdAt: msg.createdAt,
-  }];
-}
-
-function parseNimbalystToolResult(
-  record: Record<string, unknown>,
-): CanonicalEventDescriptor[] {
-  const id = typeof record.tool_use_id === 'string'
-    ? record.tool_use_id
-    : typeof record.id === 'string' ? record.id : null;
-  if (!id) return [];
-
-  const isError = record.is_error === true;
-  return [{
-    type: 'tool_call_completed',
-    providerToolCallId: id,
-    status: isError ? 'error' : 'completed',
-    isError,
-    result: typeof record.result === 'string' ? record.result : safeStringify(record.result),
-  }];
-}
-
-function tryParseObject(content: string): Record<string, unknown> | null {
-  if (!content || content[0] !== '{') return null;
-  try {
-    const parsed = JSON.parse(content);
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : null;
-  } catch {
-    return null;
-  }
-}
-
 function looksLikeErrorResult(result: unknown): boolean {
   if (typeof result === 'string') return false;
   if (!result || typeof result !== 'object') return false;
-  return (result as { isError?: unknown }).isError === true;
+  const envelope = result as { isError?: boolean; success?: boolean; output?: { isError?: boolean } };
+  return envelope.isError === true || envelope.success === false || envelope.output?.isError === true;
 }
 
 function readTargetFilePath(args: Record<string, unknown>): string | null {

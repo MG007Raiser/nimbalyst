@@ -162,8 +162,8 @@ describe('mcpEndpointRouting', () => {
 
     it('parses and applies the tools= allowlist', () => {
       expect(parseToolAllowlist(undefined)).toBeUndefined();
-      expect(parseToolAllowlist('')).toBeUndefined();
-      expect(parseToolAllowlist(['a'])).toBeUndefined();
+      expect(parseToolAllowlist('')).toEqual(new Set());
+      expect(parseToolAllowlist(['a'])).toEqual(new Set());
       const allow = parseToolAllowlist('tracker_list, tracker_get,');
       expect([...allow!]).toEqual(['tracker_list', 'tracker_get']);
 

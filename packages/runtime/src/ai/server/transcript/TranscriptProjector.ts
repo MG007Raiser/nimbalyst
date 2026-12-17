@@ -17,12 +17,7 @@ import type {
   TurnEndedPayload,
   AssistantMessagePayload,
 } from './types';
-import {
-  isAbandonedQuestionCallError,
-  isBackgroundedToolAck,
-  isInteractiveWidgetTool,
-  isQuestionTool,
-} from '../interactivePromptTools';
+import { isBackgroundedToolAck, isInteractiveWidgetTool } from '../interactivePromptTools';
 
 // ---------------------------------------------------------------------------
 // View model types
@@ -74,6 +69,12 @@ export interface TranscriptViewMessage {
   promptActor?: UserMessagePayload['promptActor'];
   /** user_message only: automated origin such as `interactive-question`. */
   promptOrigin?: string;
+  /** user_message only: id of the prompt's `ai_agent_messages` input row (in memory, #2117). */
+  rawMessageId?: number;
+  /** Set on rows read from an ancestor session into a fork's transcript: that session's id. */
+  inheritedFrom?: string;
+  /** A divider row after an ancestor's rows in a fork: the ancestor the session was forked from. */
+  forkDivider?: { sessionId: string; title?: string };
   /**
    * user_message only: shown before main persisted it. A send that then fails
    * leaves this row behind, so it must not close open questions.
@@ -223,23 +224,14 @@ function coalesceAdjacentAssistantMessages(
       previous.type === 'assistant_message' &&
       message.type === 'assistant_message' &&
       previous.subagentId === message.subagentId &&
-      previous.mode === message.mode
+      previous.mode === message.mode &&
+      // Don't fuse a thinking-only message into a regular text message --
+      // the renderer needs them as distinct UI blocks.
+      previous.thinking === undefined &&
+      message.thinking === undefined
     ) {
-      if (previous.thinking === undefined && message.thinking === undefined) {
-        previous.text = `${previous.text ?? ''}${message.text ?? ''}`;
-        continue;
-      }
-      if (
-        !previous.text &&
-        !message.text &&
-        previous.thinking !== undefined &&
-        message.thinking !== undefined &&
-        !previous.progressUpdate &&
-        !message.progressUpdate
-      ) {
-        previous.thinking = `${previous.thinking}${message.thinking}`;
-        continue;
-      }
+      previous.text = `${previous.text ?? ''}${message.text ?? ''}`;
+      continue;
     }
 
     coalesced.push(message);
@@ -271,6 +263,7 @@ function projectEvent(
       }
       if (p.promptActor) base.promptActor = p.promptActor;
       if (p.promptOrigin) base.promptOrigin = p.promptOrigin;
+      if (p.rawMessageId) base.rawMessageId = p.rawMessageId;
       break;
     }
     case 'assistant_message': {
@@ -302,16 +295,8 @@ function projectEvent(
       // `result`, so suppressing it here keeps a still-waiting prompt
       // answerable no matter which path wrote the acknowledgement -- including
       // transcripts persisted before the parser learned to drop it.
-      // The same holds when agy (Gemini) gives up on a question after its
-      // 3-minute tool-call limit: its timeout error is not the user's answer,
-      // and shown as an error it closed the card with nothing to click. Only
-      // agy reports an abandoned call this way, so other providers keep it.
-      const isAbandonedQuestion =
-        event.provider === 'antigravity-gemini-agent' &&
-        isQuestionTool(p.toolName) && p.isError === true && isAbandonedQuestionCallError(p.result);
       const isStrandedPromptAck =
-        isAbandonedQuestion ||
-        (isInteractiveWidgetTool(p.toolName) && isBackgroundedToolAck(p.result));
+        isInteractiveWidgetTool(p.toolName) && isBackgroundedToolAck(p.result);
       base.toolCall = {
         toolName: p.toolName,
         toolDisplayName: p.toolDisplayName,
@@ -322,7 +307,7 @@ function projectEvent(
         mcpServer: p.mcpServer,
         mcpTool: p.mcpTool,
         result: isStrandedPromptAck ? undefined : p.result,
-        isError: isAbandonedQuestion ? false : p.isError,
+        isError: p.isError,
         exitCode: p.exitCode,
         durationMs: p.durationMs,
         changes: p.changes,

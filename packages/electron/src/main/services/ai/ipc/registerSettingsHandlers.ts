@@ -1,4 +1,5 @@
 import { SAVED_CREDENTIAL } from '../../../../shared/providerCredentials';
+import { OpenAICompatibleProvider } from '@nimbalyst/runtime/ai/server/providers/OpenAICompatibleProvider';
 import { getProviderCredentials } from '../../credentials/providerCredentials';
 import { safeHandle } from '../../../utils/ipcRegistry';
 import { logger } from '../../../utils/logger';
@@ -8,10 +9,11 @@ import { getSettingsService } from '../../SettingsService';
 import { formatCodexTestError } from '.././aiServiceUtils';
 import { type HeadlessAgentId, getCachedHeadlessAgentAvailability, refreshHeadlessAgentAvailability } from '.././headlessAgentAvailability';
 import { scheduleMobileSettingsSync } from '.././mobileSettingsSync';
+import { registerAgentReadinessHandlers } from '.././agentReadinessRuntime';
 import { resolveProviderEnabled } from '.././modelEnablementFilter';
 import { isExtensionAgentProvider } from '.././providerResolution';
 import { type AIServiceContext } from './AIServiceContext';
-import { GeminiAntigravityProvider, ModelRegistry, OpenAICodexProvider } from '@nimbalyst/runtime/ai/server';
+import { GeminiAntigravityProvider, GeminiCodingAgentProvider, ModelRegistry, OpenAICodexProvider } from '@nimbalyst/runtime/ai/server';
 import { BrowserWindow } from 'electron';
 
 /**
@@ -22,6 +24,11 @@ import { BrowserWindow } from 'electron';
  * restart.
  */
 export function registerSettingsHandlers(ctx: AIServiceContext): void {
+  // Agent readiness and the one-click Claude sign-in (`agent-readiness:*`).
+  // Registered here so startup wiring stays out of main/index.ts; file checks
+  // run now, process probes wait for the first window to show.
+  registerAgentReadinessHandlers(ctx);
+
   /**
    * Effective on/off state for the agents whose default is decided by
    * detection rather than a constant.
@@ -64,7 +71,7 @@ export function registerSettingsHandlers(ctx: AIServiceContext): void {
     const showToolCalls = ctx.getSettingsStore().get('showToolCalls', false) as boolean;
     const chatShowToolCalls = ctx.getSettingsStore().get('chatShowToolCalls', true) as boolean;
     const aiDebugLogging = ctx.getSettingsStore().get('aiDebugLogging', false) as boolean;
-    const showPromptAdditions = ctx.getSettingsStore().get('showPromptAdditions', false) as boolean;
+    const showPromptAdditions = ctx.getSettingsStore().get('showPromptAdditionsInChat', false) as boolean;
     const showUsageIndicator = ctx.getSettingsStore().get('showUsageIndicator', true) as boolean;
     const showCodexUsageIndicator = ctx.getSettingsStore().get('showCodexUsageIndicator', true) as boolean;
     const showGeminiUsageIndicator = ctx.getSettingsStore().get('showGeminiUsageIndicator', true) as boolean;
@@ -265,11 +272,15 @@ export function registerSettingsHandlers(ctx: AIServiceContext): void {
           apiKey = 'not-required';
           break;
         case 'antigravity-gemini-agent':
-          // Antigravity CLI (`agy`) login only; no API key to test.
+          // Antigravity app login only; no API key to test.
           apiKey = 'not-required';
           break;
         case 'lmstudio':
           // LMStudio doesn't need an API key, just test the connection
+          apiKey = 'not-required';
+          break;
+        case 'openai-compatible':
+          // Endpoint keys are read from the vault by the provider.
           apiKey = 'not-required';
           break;
         default:
@@ -277,13 +288,18 @@ export function registerSettingsHandlers(ctx: AIServiceContext): void {
       }
     }
 
-    // Gemini's connectivity probe checks that the `agy` CLI is installed.
+    // Gemini's connectivity probe is the presence of the Antigravity install.
+    // Deliberately NOT a live turn: the alternative is spawning a ~120MB
+    // language server from a settings button, and a signed-out user would
+    // still pass an install check either way -- sign-in cannot be read
+    // without a keychain prompt (see headlessAgentAvailability.ts). So the
+    // check answers exactly what it can, and says so when it fails.
     if (provider === 'antigravity-gemini-agent') {
-      return GeminiAntigravityProvider.isInstalled()
+      return GeminiCodingAgentProvider.cliPath() || GeminiAntigravityProvider.isInstalled()
         ? { success: true, provider }
         : {
           success: false,
-          error: GeminiAntigravityProvider.NOT_INSTALLED_MESSAGE,
+          error: 'Install Antigravity CLI or the Antigravity desktop app to use Gemini.',
         };
     }
 
@@ -297,6 +313,15 @@ export function registerSettingsHandlers(ctx: AIServiceContext): void {
     }
 
     try {
+      // OpenAI-compatible: at least one configured endpoint lists a model.
+      // Each endpoint also has its own Test action in its settings panel.
+      if (provider === 'openai-compatible') {
+        const models = await OpenAICompatibleProvider.listModels();
+        return models.length > 0
+          ? { success: true, provider }
+          : { success: false, error: 'No endpoint returned a model. Test each endpoint in its settings.' };
+      }
+
       // For OpenAI, just try to list models as a connection test
       if (provider === 'openai') {
         // OpenAI's model list is account-scoped, not project-scoped.

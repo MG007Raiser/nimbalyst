@@ -236,9 +236,9 @@ describe('CodexACPProtocol', () => {
 
       const rows = auditRows(auditPath);
       expect(rows.find((r) => r.method === 'process:env')?.params).toEqual({
-        OPENAI_API_KEY: null,
-        ANTHROPIC_API_KEY: null,
-        GEMINI_API_KEY: null,
+        OPENAI_API_KEY: false,
+        ANTHROPIC_API_KEY: false,
+        GEMINI_API_KEY: false,
       });
       expect(rows.some((r) => r.method === 'session/set_config_option' && r.params.configId === 'mode' && r.params.value === 'accept-edits')).toBe(true);
       expect(rows.some((r) => r.method === 'session/set_config_option' && r.params.configId === 'model' && r.params.value === 'gemini-4-argon')).toBe(true);
@@ -248,49 +248,95 @@ describe('CodexACPProtocol', () => {
     }
   }, 15000);
 
-  it('terminates the spawned agent through the process-tree terminator on destroy', async () => {
-    const workspacePath = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-acp-destroy-'));
-    const terminated: Array<number | undefined> = [];
-    let exitCount = 0;
+  it('applies an explicit effort over the suffix of a legacy combined model id', async () => {
+    const workspacePath = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-acp-effort-'));
+    const auditPath = path.join(workspacePath, 'audit');
     const protocol = new CodexACPProtocol('', {
-      platform: 'antigravity-gemini-acp',
-      apiKeyEnvVar: null,
-      command: process.execPath,
-      args: [agyFixturePath()],
-      onProcessExit: () => { exitCount += 1; },
-      terminateProcessTree: (child) => {
-        terminated.push(child.pid);
-        child.kill();
-      },
+      platform: 'antigravity-gemini-acp', apiKeyEnvVar: null, command: process.execPath, args: [agyFixturePath()],
+      env: { AGY_ACP_TEST_AUDIT_PATH: auditPath }, applyModel: true,
     });
-
     try {
-      await protocol.createSession({ workspacePath, permissionMode: 'ask' });
-      protocol.destroy();
-      expect(terminated).toHaveLength(1);
-      expect(typeof terminated[0]).toBe('number');
-      expect(exitCount).toBe(1);
-
-      // A second destroy has no child left to terminate.
-      protocol.destroy();
-      expect(terminated).toHaveLength(1);
+      const session = await protocol.createSession({ workspacePath, model: 'gemini-4-argon-high', raw: { effortLevel: 'low' } });
+      expect(session.appliedModel).toBe('gemini-4-argon-low');
+      const legacyOnly = await protocol.createSession({ workspacePath, model: 'gemini-4-argon-medium' });
+      expect(legacyOnly.appliedModel).toBe('gemini-4-argon-medium');
     } finally {
       protocol.destroy();
       fs.rmSync(workspacePath, { recursive: true, force: true });
     }
   }, 15000);
 
-  it('names agy MCP tool calls mcp__<server>__<tool> on the live stream', () => {
-    // The live path and CodexACPRawParser must agree, or a question renders as
-    // a widget only after reload. agy titles these `Run mcp_<server>_<tool>`.
-    const protocol = new CodexACPProtocol('', { platform: 'antigravity-gemini-acp', apiKeyEnvVar: null });
-    const derive = (title: string, kind: string) =>
-      (protocol as unknown as { deriveToolName(t: string, k: string): string }).deriveToolName(title, kind);
-    expect(derive('Run mcp_nimbalyst_PromptForUserInput', 'other')).toBe('mcp__nimbalyst__PromptForUserInput');
-    expect(derive('Run mcp_nimbalyst_display_to_user', 'other')).toBe('mcp__nimbalyst__display_to_user');
-    expect(derive('Run update_steps', 'other')).toBe('Run update_steps');
-    expect(derive('nimbalyst/PromptForUserInput', 'other')).toBe('mcp__nimbalyst__PromptForUserInput');
-  });
+  function agyProtocol(auditPath: string, env: Record<string, string> = {}, onAvailableCommands?: (sessionId: string, names: string[]) => void) {
+    return new CodexACPProtocol('', {
+      platform: 'antigravity-gemini-acp',
+      apiKeyEnvVar: null,
+      command: process.execPath,
+      args: [agyFixturePath()],
+      env: { AGY_ACP_TEST_AUDIT_PATH: auditPath, ...env },
+      onAvailableCommands: onAvailableCommands
+        ? (sessionId, commands) => onAvailableCommands(sessionId, commands.map(c => c.name))
+        : undefined,
+    });
+  }
+
+  it('keeps each session\'s command catalog, including updates sent outside a turn', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-acp-commands-'));
+    const a = path.join(root, 'alpha');
+    const b = path.join(root, 'beta');
+    fs.mkdirSync(a);
+    fs.mkdirSync(b);
+    const announced: Array<[string, string[]]> = [];
+    const protocol = agyProtocol(path.join(root, 'audit'), {}, (id, names) => announced.push([id, names]));
+    try {
+      const first = await protocol.createSession({ workspacePath: a });
+      const second = await protocol.createSession({ workspacePath: b });
+      // No prompt has been sent: the catalog arrives after session/new returns.
+      expect((await protocol.waitForAvailableCommands(first.id, 2000))?.map(c => c.name)).toEqual(['goal', 'compact', 'cwd-alpha']);
+      expect((await protocol.waitForAvailableCommands(second.id, 2000))?.map(c => c.name)).toEqual(['goal', 'compact', 'cwd-beta']);
+      expect(protocol.getAvailableCommands(first.id)[0]).toMatchObject({ name: 'goal', description: expect.stringContaining('goal') });
+      expect(announced.map(([id]) => id).sort()).toEqual([first.id, second.id].sort());
+      protocol.cleanupSession(first);
+      expect(protocol.getAvailableCommands(first.id)).toEqual([]);
+      expect(protocol.getAvailableCommands(second.id).map(c => c.name)).toContain('cwd-beta');
+    } finally {
+      protocol.destroy();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }, 15000);
+
+  it('sends system instructions through the advertised append field so the prompt text stays first', async () => {
+    const workspacePath = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-acp-append-'));
+    const auditPath = path.join(workspacePath, 'audit');
+    const protocol = agyProtocol(auditPath);
+    try {
+      const session = await protocol.createSession({ workspacePath, systemPrompt: 'SYSTEM RULES' });
+      for await (const _event of protocol.sendMessage(session, { content: '/goal ship it', systemPrompt: 'SYSTEM RULES' } as never)) { /* drain */ }
+      const rows = auditRows(auditPath);
+      expect(rows.find(r => r.method === 'session/new')?.params.systemPromptAppend).toBe('SYSTEM RULES');
+      const prompt = rows.find(r => r.method === 'session/prompt')!.params as unknown as { blocks: string[]; prompt: string };
+      expect(prompt.blocks).toEqual(['text']);
+      expect(prompt.prompt).toBe('/goal ship it');
+    } finally {
+      protocol.destroy();
+      fs.rmSync(workspacePath, { recursive: true, force: true });
+    }
+  }, 15000);
+
+  it('keeps the inline instructions block for an agent that does not advertise the append field', async () => {
+    const workspacePath = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-acp-noappend-'));
+    const auditPath = path.join(workspacePath, 'audit');
+    const protocol = agyProtocol(auditPath, { AGY_ACP_TEST_NO_SYSTEM_PROMPT_APPEND: '1' });
+    try {
+      const session = await protocol.createSession({ workspacePath, systemPrompt: 'SYSTEM RULES' });
+      for await (const _event of protocol.sendMessage(session, { content: 'hello', systemPrompt: 'SYSTEM RULES' } as never)) { /* drain */ }
+      const rows = auditRows(auditPath);
+      expect(rows.find(r => r.method === 'session/new')?.params.systemPromptAppend).toBeNull();
+      expect((rows.find(r => r.method === 'session/prompt')!.params as unknown as { blocks: string[] }).blocks).toEqual(['resource', 'text']);
+    } finally {
+      protocol.destroy();
+      fs.rmSync(workspacePath, { recursive: true, force: true });
+    }
+  }, 15000);
 });
 
 describe('appendBoundedTail', () => {

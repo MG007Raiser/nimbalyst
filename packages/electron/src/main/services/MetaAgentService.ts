@@ -33,14 +33,19 @@ import { AIService } from './ai/AIService';
 import { setMetaAgentToolFns } from '../mcp/metaAgentServer';
 import { computeNotificationSignature } from './metaAgentNotificationSignature';
 import { deletePendingChildUpdates } from './ai/pendingChildUpdates';
+import { unreadReportGuidance } from './ai/reportFolding';
 import { inheritedOwnership, isParentNotificationSuppressed } from './extensionSessions/sessionOwnership';
 import { childReportingMetadata, resolveChildReporting, type ChildReporting } from './childReporting';
+import { getSettingsService } from './SettingsService';
 import { startExtensionSessionService } from './extensionSessions/extensionSessionsService';
 import { broadcastSessionCreated } from './session/broadcastSessionCreated';
-import { coalesceAcpMessageChunks, extractMessageText, extractUserPrompts } from './metaAgentMessageText';
+import { extractMessageText, extractUserPrompts } from './metaAgentMessageText';
 import type { NotificationOptions, NotificationResult } from './NotificationService';
 import type { MobilePushResult } from '@nimbalyst/runtime/sync/types';
 import { composeNotificationTitle } from '../../shared/notificationTitle';
+import { replaceDeprecatedSelection } from '@nimbalyst/runtime/ai/retiredProviders';
+import { listModelsForAgent, loadAgentModelCatalog } from './ai/agentModelCatalog';
+import { describeUnresolvedModel, resolveModelName } from './ai/modelNameMatching';
 
 type SessionStatusValue = 'idle' | 'running' | 'waiting_for_input' | 'error' | 'interrupted';
 type PromptType = 'permission_request' | 'ask_user_question_request' | 'exit_plan_mode_request';
@@ -135,6 +140,15 @@ function normalizeStoredChildModelIdentifier(
   return model;
 }
 
+/** Reported to the caller when the model it asked for was not a valid identifier. */
+interface ModelResolutionReport {
+  requested: string;
+  /** The offered model id the name was resolved to. */
+  resolved?: string;
+  /** Why the name was used as given instead, with the offered models it could mean. */
+  note?: string;
+}
+
 interface SpawnSessionArgs {
   title?: string;
   prompt: string;
@@ -206,6 +220,7 @@ export class MetaAgentService {
   private sessionManager: SessionManager | null = null;
   private unsubscribeStateListener: (() => void) | null = null;
   private notificationSignatures = new Map<string, string>();
+  private planReviewsInFlight = new Set<string>();
   private ipcHandlersRegistered = false;
   private showNotificationWithResult: ShowNotificationWithResult | null = null;
   private requestMobilePush: RequestMobilePush | null = null;
@@ -274,6 +289,8 @@ export class MetaAgentService {
       setMetaAgentToolFns({
         listWorktrees: (metaSessionId, workspaceId) =>
           this.listWorktreesJson(metaSessionId, workspaceId),
+        listModels: (_metaSessionId, workspaceId, args) =>
+          listModelsForAgent(workspaceId || undefined, args.query),
         createSession: (metaSessionId, workspaceId, args) =>
           this.createChildSession(metaSessionId, workspaceId, args),
         spawnSession: (callerSessionId, workspaceId, args) =>
@@ -453,8 +470,86 @@ export class MetaAgentService {
     args: CreateChildSessionArgs
   ): Promise<string> {
     const childReporting = resolveChildReporting(args.reporting);
-    const result = await this.createChildSessionInternal(metaSessionId, workspaceId, { ...args, childReporting });
-    return JSON.stringify({ ...result, reporting: childReporting }, null, 2);
+    const requested = await this.resolveRequestedModel(args.model, {
+      provider: args.provider,
+      callerSessionId: metaSessionId,
+      workspacePath: workspaceId,
+    });
+    const result = await this.createChildSessionInternal(metaSessionId, workspaceId, {
+      ...args,
+      model: requested.model,
+      provider: requested.provider,
+      childReporting,
+    });
+    return JSON.stringify({
+      ...result,
+      reporting: childReporting,
+      ...(requested.report ? { modelResolution: requested.report } : {}),
+    }, null, 2);
+  }
+
+  /**
+   * Turn the model an agent asked for into one this install offers. A valid
+   * identifier is used as given and costs nothing here. Anything else ("neon")
+   * is matched against the offered models: exactly one match is used, and the
+   * caller is told which id that was.
+   *
+   * A name that matches none or several is left to the existing resolution, so
+   * nothing that worked before stops working (a non-Claude caller may pass a
+   * raw model id the picker does not list). Where that resolution rejects the
+   * name, the error now names the models it could have meant.
+   */
+  private async resolveRequestedModel(
+    requested: string | undefined,
+    options: {
+      provider?: string;
+      callerSessionId: string;
+      callerProvider?: string | null;
+      workspacePath: string;
+    }
+  ): Promise<{ model?: string; provider?: string; report?: ModelResolutionReport }> {
+    const { provider } = options;
+    if (!requested || ModelIdentifier.tryParse(requested)) {
+      return { model: requested, provider };
+    }
+
+    const callerProvider = options.callerProvider !== undefined
+      ? options.callerProvider
+      : (await AISessionsRepository.get(options.callerSessionId))?.provider ?? null;
+
+    let catalog;
+    try {
+      catalog = await loadAgentModelCatalog(options.workspacePath || undefined);
+    } catch (error) {
+      // The catalog asks every enabled provider for its models. If that fails,
+      // the name is handled exactly as it was before this lookup existed.
+      console.warn('[MetaAgentService] Could not list offered models to resolve a model name:', error);
+      return { model: requested, provider };
+    }
+
+    const resolution = resolveModelName(
+      requested,
+      provider ? catalog.filter(model => model.provider === provider) : catalog,
+      callerProvider,
+    );
+    if (resolution.kind === 'resolved') {
+      const { id, provider: modelProvider } = resolution.model;
+      return {
+        model: id,
+        // An extension agent may offer ids with no "provider:" prefix; those
+        // only run when the provider travels with them.
+        provider: provider ?? (id.startsWith(`${modelProvider}:`) ? undefined : modelProvider),
+        report: { requested, resolved: id },
+      };
+    }
+
+    const guidance = describeUnresolvedModel(requested, resolution);
+    try {
+      normalizeStoredChildModelIdentifier(provider ?? callerProvider, requested);
+    } catch (error) {
+      throw new Error(`${error instanceof Error ? error.message : String(error)}. ${guidance}`);
+    }
+    return { model: requested, provider, report: { requested, note: guidance } };
   }
 
   private async createChildSessionInternal(
@@ -557,7 +652,7 @@ export class MetaAgentService {
     const explicitModel = normalizeStoredChildModelIdentifier(explicitModelProvider, args.model ?? null);
     const model = explicitModel || defaultModel;
     const parsed = ModelIdentifier.tryParse(model);
-    const provider = (args.provider ||
+    const resolvedProvider = (args.provider ||
       parsed?.provider ||
       parentProvider ||
       'claude-code') as AIProviderType;
@@ -569,16 +664,21 @@ export class MetaAgentService {
     const parentModelProvider = parentModel
       ? (ModelIdentifier.tryParse(parentModel)?.provider ?? parentProvider)
       : null;
-    const normalizedModel =
+    const resolvedModel =
       explicitModel
-      || (parentModel && parentModelProvider === provider ? parentModel : null)
-      || ModelIdentifier.getDefaultModelId(provider);
+      || (parentModel && parentModelProvider === resolvedProvider ? parentModel : null)
+      || ModelIdentifier.getDefaultModelId(resolvedProvider);
+    // A new child never runs on a deprecated provider, whatever its parent runs on.
+    const replacedSelection = replaceDeprecatedSelection(resolvedProvider, resolvedModel);
+    const provider = replacedSelection.provider as AIProviderType;
+    const normalizedModel = replacedSelection.model;
 
     const callerProvidedTitle = !!args.title?.trim() && !args.provisionalTitle;
     const title = (args.title || this.deriveTitleFromPrompt(args.prompt) || 'Meta Task').trim();
 
     const sessionId = randomUUID();
-    const releaseCapacity = await reserveChildSpawnCapacity(workspaceKey, metaSessionId, sessionId);
+    const releaseCapacity = await reserveChildSpawnCapacity(workspaceKey, metaSessionId, sessionId, databaseWorker,
+      () => getSettingsService().get('ai.childReportingMode') === 'automatic');
     try {
       let worktreeId: string | null = null;
       let worktreePath: string | null = null;
@@ -674,7 +774,7 @@ export class MetaAgentService {
         ...inheritedOwnership(callerMetadata),
         ...(childToolScope ? { toolScope: childToolScope } : {}),
         ...(childEffortLevel ? { effortLevel: childEffortLevel } : {}),
-        ...childReportingMetadata(args.childReporting, metaSessionId),
+        ...childReportingMetadata(args.childReporting, metaSessionId, getSettingsService().get('ai.childReportingMode')),
         ...(args.parentSessionIdOverride === null && !args.useWorktree ? { isolated: true } : {}),
       };
 
@@ -695,6 +795,12 @@ export class MetaAgentService {
         hasBeenNamed: callerProvidedTitle,
         metadata: childMetadata,
       }), preferredParentId, besideCallerParentId);
+
+      // A successor started beside its caller takes over the caller's slot in
+      // the session list, so it keeps the caller's pin (#1898).
+      if (args.besideCaller === true && parentSession?.isPinned) {
+        await AISessionsRepository.updateMetadata(sessionId, { isPinned: true } as any);
+      }
 
       const initialPrompt = args.prompt?.trim();
       const shouldBypassExecution = this.shouldBypassChildAgentExecutionForTests();
@@ -783,8 +889,13 @@ export class MetaAgentService {
     // copies the caller's model so the new session keeps the same provider/model
     // (e.g. opus stays on opus). Falling through to undefined lets
     // createChildSessionInternal use the global default.
+    const requested = await this.resolveRequestedModel(args.model, {
+      callerSessionId: parentSessionId,
+      callerProvider: parent.provider ?? null,
+      workspacePath: workspaceKey,
+    });
     const effectiveModel =
-      args.model ?? (args.inheritModel ? parent.model ?? undefined : undefined);
+      requested.model ?? (args.inheritModel ? parent.model ?? undefined : undefined);
 
     const childResult = await this.createChildSessionInternal(parentSessionId, workspaceKey, {
       title: args.title,
@@ -792,6 +903,7 @@ export class MetaAgentService {
       useWorktree: !!args.useWorktree,
       worktreeId: inheritedWorktreeId,
       model: effectiveModel,
+      provider: requested.provider,
       effortLevel: args.effortLevel,
       parentSessionIdOverride: workstreamId,
       besideCaller: args.besideCaller === true,
@@ -806,6 +918,7 @@ export class MetaAgentService {
       workstreamId,
       promotedParent,
       reporting,
+      ...(requested.report ? { modelResolution: requested.report } : {}),
     }, null, 2);
   }
 
@@ -977,16 +1090,27 @@ export class MetaAgentService {
     // Queue before interrupting: the drive that follows the interrupt has to
     // find this row, and an interrupt that lands first would just idle the
     // session with nothing waiting for it.
-    const queued = await this.aiService.queuePromptForSession(
-      sessionId,
-      normalizedPrompt,
-      undefined,
-      { promptProvenance },
-    );
+    //
+    // A report or status joins the sender's own still-pending report row when
+    // there is one, so a backlog from one sender stays one row and the sender
+    // learns it is unread (NIM-7822). Never for an interrupt: that caller wants
+    // this message to drive the queue now.
+    const isReport = messageKind === 'report' || messageKind === 'status';
+    const folded = isReport && !interrupt
+      ? await this.aiService.foldReportIntoPending(sessionId, originSessionId, normalizedPrompt)
+      : null;
+    const queued = folded
+      ? { id: folded.id, prompt: normalizedPrompt }
+      : await this.aiService.queuePromptForSession(
+        sessionId,
+        normalizedPrompt,
+        undefined,
+        { promptProvenance },
+      );
+    const unreadGuidance = folded ? unreadReportGuidance(folded.parts) : null;
     const status = (statusRow?.status || 'idle') as SessionStatusValue;
     const workspaceForDrive = session.worktreePath || session.workspacePath || workspaceId;
-    // A report never wakes an idle recipient: it waits for that session's next
-    // turn, where drain-time coalescing folds it in with whatever else arrived.
+    // Batch informational arrivals without depending on a mounted transcript.
     const idle = status === 'idle' || status === 'interrupted' || status === 'error';
     const heldForNextTurn = idle && !interrupt && (messageKind === 'report' || messageKind === 'status');
     const idleEnoughToDrive = idle && !heldForNextTurn;
@@ -1000,6 +1124,9 @@ export class MetaAgentService {
     let interruptMethod: string | null = null;
     let interruptDeferred: string | null = null;
     let driveOutcome: string | null = null;
+    const deferredDrive = heldForNextTurn
+      ? this.aiService.requestDeferredReportDrive(sessionId, workspaceForDrive)
+      : null;
 
     if (shouldInterrupt) {
       const result = await this.aiService.interruptCurrentTurn(sessionId);
@@ -1032,7 +1159,16 @@ export class MetaAgentService {
       statusBeforeQueue: status,
       processingTriggered,
       interrupted,
+      ...(folded ? { foldedIntoPendingReport: true, unreadReportsFromYou: folded.parts } : {}),
+      ...(unreadGuidance ? { guidance: unreadGuidance } : {}),
       ...(heldForNextTurn ? { heldForNextTurn } : {}),
+      ...(deferredDrive ? {
+        deferredDriveScheduled: deferredDrive.scheduled,
+        ...(deferredDrive.scheduled
+          ? { deferredDriveCoalesced: deferredDrive.coalesced,
+            ...(!deferredDrive.coalesced ? { deferredDriveDelayMs: deferredDrive.delayMs } : {}) }
+          : { deferredDriveHeldReason: deferredDrive.reason }),
+      } : {}),
       ...(interruptMethod ? { interruptMethod } : {}),
       ...(interruptSkippedReason ? { interruptSkippedReason } : {}),
       ...(interruptDeferred ? { interruptDeferred } : {}),
@@ -1225,6 +1361,16 @@ export class MetaAgentService {
         return;
       }
 
+      const automatic = () => session.metadata?.childReportingMode !== 'manual'
+        && getSettingsService().get('ai.childReportingMode') === 'automatic';
+      if (!automatic()) {
+        if (eventType === 'session:waiting') {
+          const result = await this.buildSessionResultData(sessionId, session.workspacePath, undefined, false);
+          await this.ensurePlanTrackerItem(session.workspacePath, sessionId, result);
+        }
+        return;
+      }
+
       const metaSession = await AISessionsRepository.get(session.createdBySessionId);
       if (!metaSession?.workspacePath) {
         return;
@@ -1289,7 +1435,9 @@ export class MetaAgentService {
       // stale pending row keeps the parent's queue proportional to the number of
       // children rather than to the number of turns they take.
       //
+      if (!automatic()) return;
       await deletePendingChildUpdates(session.createdBySessionId, session.id);
+      if (!automatic()) return;
 
       await this.aiService.queuePromptForSession(
         session.createdBySessionId,
@@ -1311,7 +1459,7 @@ export class MetaAgentService {
       // spins the meta-agent wakeup loop with no backoff (an antigravity 429
       // child settles instantly into 'error' every cycle). Native children
       // settle 'session:completed', so this gate is a no-op for them.
-      if (eventType !== 'session:error' && (metaStatus === 'idle' || metaStatus === 'interrupted' || metaStatus === 'error')) {
+      if (automatic() && eventType !== 'session:error' && (metaStatus === 'idle' || metaStatus === 'interrupted' || metaStatus === 'error')) {
         await this.aiService.triggerQueuedPromptProcessingForSession(metaSession.id, metaSession.workspacePath, 'meta-agent');
       }
     } catch (error) {
@@ -1450,10 +1598,9 @@ export class MetaAgentService {
     // response fields mid-session once a child passed 500 rows. Results come from
     // the newest page; the first page is read only for the prompts it adds.
     const PAGE = 500;
-    const tail = await AgentMessagesRepository.listTail(sessionId, PAGE);
-    const messages = coalesceAcpMessageChunks(tail);
+    const messages = await AgentMessagesRepository.listTail(sessionId, PAGE);
     const firstTailId = messages[0]?.id ?? Number.POSITIVE_INFINITY;
-    const head = tail.length < PAGE ? [] : await AgentMessagesRepository.list(sessionId, { limit: PAGE });
+    const head = messages.length < PAGE ? [] : await AgentMessagesRepository.list(sessionId, { limit: PAGE });
     const userPrompts = extractUserPrompts([...head.filter((m) => (m.id ?? 0) < firstTailId), ...messages]);
     const recentMessages = this.extractRecentMessages(messages, 3);
     const pendingPrompt = await this.getPendingInteractivePrompt(sessionId);
@@ -1652,6 +1799,22 @@ export class MetaAgentService {
     }
 
     const sourceRef = `meta-agent-plan:${sessionId}:${pendingPrompt.promptId}`;
+    if (this.planReviewsInFlight.has(sourceRef)) return;
+    this.planReviewsInFlight.add(sourceRef);
+    try {
+      await this.createPlanTrackerItem(workspaceId, sessionId, sourceRef, result.title, pendingPrompt);
+    } finally {
+      this.planReviewsInFlight.delete(sourceRef);
+    }
+  }
+
+  private async createPlanTrackerItem(
+    workspaceId: string,
+    sessionId: string,
+    sourceRef: string,
+    sessionTitle: string,
+    pendingPrompt: NonNullable<SessionResultData['pendingPrompt']>,
+  ): Promise<void> {
     const { rows: existing } = await databaseWorker.query<{ id: string }>(
       `SELECT id FROM tracker_items WHERE workspace = $1 AND source_ref = $2 LIMIT 1`,
       [workspaceId, sourceRef]
@@ -1661,7 +1824,7 @@ export class MetaAgentService {
     }
 
     const trackerId = randomUUID();
-    const title = `Plan review: ${result.title}`;
+    const title = `Plan review: ${sessionTitle}`;
     const description = typeof pendingPrompt.content.planFilePath === 'string'
       ? `Plan generated by child session ${sessionId}.\nPlan file: ${pendingPrompt.content.planFilePath}`
       : `Plan generated by child session ${sessionId}.`;

@@ -8,6 +8,8 @@
  *                                      mobile sync ceiling
  *   - `slimClaudeCodeChunkForStorage`  drop dead weight at write time
  *   - `toolOutputRetention`            tombstone aged output to reclaim disk
+ *   - `outputRetention`                the manual `toolOutputs` cleanup, same
+ *                                      policy plus a few shapes of its own
  *
  * They each used to carry their own idea of the chunk shape, and they drifted.
  * The retention rewriter -- the newest of the three -- never learned about the
@@ -367,10 +369,9 @@ export function providerPayloadSlots(chunk: unknown, source: string): PayloadSlo
     collectCodexSlots(chunk, out);
     collectHeadlessAgentSlots(chunk, out);
   } else if (source.startsWith('antigravity-gemini-agent') || source.startsWith('gemini-antigravity')) {
-    // Handles both legacy Connect-RPC tool rows (`{name, args, result}`) and
-    // ACP `session/update` tool_call_update rows (`update.rawOutput`).
+    // Both spellings: the second is what rows written while Gemini shipped as
+    // an extension carry (`gemini-antigravity/antigravity-server`).
     collectGeminiSlots(chunk, out);
-    collectCodexSlots(chunk, out);
   }
 
   return out;

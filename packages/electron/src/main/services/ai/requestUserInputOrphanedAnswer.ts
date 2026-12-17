@@ -16,10 +16,12 @@
  */
 
 import { createHash } from 'node:crypto';
-import { persistInteractivePromptTerminalResult } from './askUserQuestionFallbackResolution';
 import { getSessionStateManager } from '@nimbalyst/runtime/ai/server/SessionStateManager';
+import { persistInteractivePromptTerminalResult } from './askUserQuestionFallbackResolution';
+import { isLeadTurnPending } from './drainFollowUp';
 import { hasLiveInteractivePrompt } from '../../mcp/tools/interactivePromptLiveness';
 import { getQueuedPromptsStore } from '../RepositoryManager';
+import type { QueuedPrompt } from '../PGLiteQueuedPromptsStore';
 
 export type ResumeSessionWithAnswer = (args: {
   event: Electron.IpcMainInvokeEvent;
@@ -34,15 +36,27 @@ let resumeSession: ResumeSessionWithAnswer | null = null;
 export function configureRequestUserInputResume(
   value: ResumeSessionWithAnswer,
   publish?: (sessionId: string) => Promise<void>,
-  drive?: DriveQueuedAnswer,
+  drive?: (sessionId: string, workspacePath: string) => Promise<unknown>,
 ): void {
   resumeSession = value;
   publishQueue = publish;
   driveQueue = drive;
 }
 
-/** Asks the queue driver to send what is pending now, or as soon as the turn ends. */
-export type DriveQueuedAnswer = (sessionId: string, workspacePath: string) => Promise<unknown>;
+/**
+ * True when resuming the session now would replace a turn, because sendMessage
+ * aborts the running request: another prompt is blocking the turn, the turn
+ * is running or streaming, or the provider has emitted a wake for a
+ * turn it is about to start. A replaced Claude Code turn is left unanswered in
+ * the CLI transcript, and the resumed CLI fills it with a synthetic
+ * "No response requested." reply that the agent then reads as its own.
+ */
+export function shouldQueueAnswerUntilTurnEnds(sessionId: string): boolean {
+  if (hasLiveInteractivePrompt(sessionId)) return true;
+  const live = getSessionStateManager().getSessionState(sessionId);
+  if (live && (live.status === 'running' || live.isStreaming)) return true;
+  return isLeadTurnPending(sessionId);
+}
 
 /**
  * Same payload the live tool result carries, so the agent reads the answers
@@ -53,49 +67,85 @@ export type DriveQueuedAnswer = (sessionId: string, workspacePath: string) => Pr
  * Resuming now would replace that turn (sendMessage aborts the running
  * request), so the answer goes through the prompt queue and is sent when the
  * turn ends. The id is derived from the card, so a repeat cannot queue it twice.
- *
- * The turn can end while the answer is being saved: its own end-of-turn queue
- * check then finds nothing and the driver disarms. So the answer asks for a
- * drive itself once it is saved. The driver sends it now if the session is
- * idle, and otherwise arms a wake-up for when the turn ends.
  */
 export async function queueAnswerUntilTurnEnds(args: {
   sessionId: string;
   promptId: string;
   message: string;
-  workspacePath?: string;
   publish?: (sessionId: string) => Promise<void>;
-  drive?: DriveQueuedAnswer;
+  /**
+   * Asks the queue driver to look at the row. The turn's own end dispatches
+   * the queue, but it may have ended before the row existed; a drive while the
+   * turn still runs just waits for it to go idle.
+   */
+  drive?: () => Promise<unknown>;
 }): Promise<void> {
-  const { sessionId, promptId, message, workspacePath, publish, drive } = args;
-  const id = `answer-${createHash('sha256').update(JSON.stringify([sessionId, promptId])).digest('hex')}`;
+  const { sessionId, promptId, message, publish, drive } = args;
+  const id = `${ANSWER_ID_PREFIX}${createHash('sha256').update(JSON.stringify([sessionId, promptId])).digest('hex')}`;
   const queue = getQueuedPromptsStore();
   if (!(await queue.get(id))) {
     // Not a human turn: it must not supersede other open questions.
     await queue.create({ id, sessionId, prompt: message, documentContext: { promptOrigin: 'interactive-question' } });
   }
   await publish?.(sessionId);
-  if (drive && workspacePath) {
-    void drive(sessionId, workspacePath).catch((err) =>
-      console.error(`[SessionHandlers] Failed to drive the queued answer for ${promptId}: ${err}`));
-  }
+  await drive?.();
 }
 
 let publishQueue: ((sessionId: string) => Promise<void>) | undefined;
-let driveQueue: DriveQueuedAnswer | undefined;
+let driveQueue: ((sessionId: string, workspacePath: string) => Promise<unknown>) | undefined;
+
+/** Queue rows created by queueAnswerUntilTurnEnds, and only those. */
+const ANSWER_ID_PREFIX = 'answer-';
+const RESUME_HEADER = /^\[Resuming after [^\]\n]*\]\n+/;
+export const LATE_ANSWER_PREAMBLE =
+  "[The user answered one of your earlier questions while you were working. The call that asked it had already ended, so the answer arrives as this message rather than as that call's result.]";
 
 /**
- * Whether an answer with no live waiter has to wait for the running turn.
- *
- * Another live prompt always means a turn is running (NIM-7649). Gemini adds a
- * second case: agy ends every MCP tool call after 3 minutes, tells the model
- * the call timed out, and the model carries on. The card stays answerable, so
- * the answer usually arrives while that turn is still working. Resuming would
- * cut it off mid-task, so the answer is queued and sent when the turn ends.
+ * Claims the answers queued for a running Claude Code turn so the runtime's
+ * late-answer hook can hand them to the turn at its next tool boundary. The
+ * claim keeps the turn-end dispatch from sending them a second time, and an
+ * answer the dispatch already took is skipped. `settle(true)` completes them;
+ * `settle(false)` puts them back in the queue for the turn end.
  */
-export function answerMustWaitForTurn(sessionId: string, provider: string | undefined): boolean {
-  if (hasLiveInteractivePrompt(sessionId)) return true;
-  return provider === 'antigravity-gemini-agent' && getSessionStateManager().isSessionActive(sessionId);
+export async function takeLateAnswersForRunningTurn(
+  sessionId: string,
+  notifyClaimed?: (promptId: string) => void,
+): Promise<{ text: string; settle(delivered: boolean): Promise<void> } | null> {
+  const queue = getQueuedPromptsStore();
+  const claimed: QueuedPrompt[] = [];
+  for (const row of await queue.listPending(sessionId)) {
+    if (!row.id.startsWith(ANSWER_ID_PREFIX)) continue;
+    const taken = await queue.claim(row.id);
+    if (taken) claimed.push(taken);
+  }
+  if (claimed.length === 0) return null;
+
+  return {
+    text: [LATE_ANSWER_PREAMBLE, ...claimed.map((row) => row.prompt.replace(RESUME_HEADER, ''))].join('\n\n'),
+    settle: async (delivered) => {
+      for (const row of claimed) {
+        try {
+          if (delivered) {
+            await queue.complete(row.id);
+            notifyClaimed?.(row.id);
+          } else if (queue.releaseClaim) {
+            // Flip the claim back to pending in place: the row is never absent,
+            // so a failed write leaves it claimed (the boot sweep recovers it)
+            // instead of deleting what the user typed.
+            await queue.releaseClaim(row.id);
+          } else {
+            // Same id, so a repeat answer still cannot queue it twice.
+            await queue.delete(row.id);
+            await queue.create({ id: row.id, sessionId, prompt: row.prompt, documentContext: row.documentContext });
+          }
+        } catch (err) {
+          console.error(`[SessionHandlers] Failed to settle queued answer ${row.id} (delivered=${delivered}): ${err}`);
+        }
+      }
+      console.log(`[SessionHandlers] ${claimed.length} queued answer(s) ${delivered ? 'handed to the running turn' : 'returned to the queue'}: ${sessionId}`);
+      await publishQueue?.(sessionId).catch((err) => console.error(`[SessionHandlers] Failed to publish the queue after a late answer: ${err}`));
+    },
+  };
 }
 
 export function buildRequestUserInputResumeMessage(answers: Record<string, unknown>): string {
@@ -128,21 +178,20 @@ export async function settleOrphanedRequestUserInput(args: {
     console.warn(`[SessionHandlers] No live waiter for PromptForUserInput on claude-code-cli; not auto-resuming: ${sessionId}`);
     return;
   }
-  // A turn is running that this answer must not replace: another prompt is
-  // blocking it (the answer was for an older card, NIM-7649), or Gemini went on
-  // after agy timed the question out. sendMessage replaces the running request,
-  // so the answer is queued for when the turn ends.
-  if (answerMustWaitForTurn(sessionId, session.provider)) {
-    console.warn(`[SessionHandlers] PromptForUserInput ${promptId} has no live waiter and a turn is running; queuing the answer: ${sessionId}`);
+  // A turn is running or blocked on another prompt (the answer was for an
+  // older card). Resuming would abort that turn, since sendMessage replaces
+  // the running request; the answer is queued for when it ends (NIM-7649).
+  if (shouldQueueAnswerUntilTurnEnds(sessionId)) {
+    console.warn(`[SessionHandlers] PromptForUserInput ${promptId} has no live waiter but the turn is still running; queuing the answer: ${sessionId}`);
+    const { workspacePath } = session;
+    const drive = driveQueue;
     await queueAnswerUntilTurnEnds({
       sessionId,
       promptId,
       message: buildRequestUserInputResumeMessage(answers),
-      workspacePath: session.workspacePath,
       publish: publishQueue,
-      drive: driveQueue,
-    })
-      .catch((err) => console.error(`[SessionHandlers] Failed to queue the PromptForUserInput answer for ${promptId}: ${err}`));
+      drive: drive && workspacePath ? () => drive(sessionId, workspacePath) : undefined,
+    }).catch((err) => console.error(`[SessionHandlers] Failed to queue the PromptForUserInput answer for ${promptId}: ${err}`));
     return;
   }
   if (!resumeSession) {

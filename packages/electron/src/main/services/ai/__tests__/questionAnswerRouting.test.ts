@@ -19,11 +19,12 @@ const h = vi.hoisted(() => {
     reservations: new Map<string, unknown>(),
     handlers: new Map<string, (...args: any[]) => any>(),
     provider: 'claude-code',
-    providerInstance: undefined as undefined | { rejectAskUserQuestion: (...a: unknown[]) => void; abort: () => void },
-    queued: new Map<string, { id: string; sessionId: string; prompt: string; documentContext?: unknown }>(),
-    runningTurns: new Set<string>(),
-    /** What the queue held each time a drive was requested. */
-    drives: [] as Array<{ sessionId: string; workspacePath: string; queued: number }>,
+    providerInstance: undefined as undefined | { rejectAskUserQuestion?: (...a: unknown[]) => void; abort?: () => void; isLeadBusy?: () => boolean },
+    queued: new Map<string, { id: string; sessionId: string; prompt: string; documentContext?: unknown; status?: string }>(),
+    /** Rows the turn-end dispatch claims between our list and our claim. */
+    raced: new Set<string>(),
+    /** Queue writes that put a row back fail. */
+    failWrites: false,
   };
 });
 
@@ -58,33 +59,48 @@ vi.mock('../../../mcp/tools/codexToolCallResolver', () => ({
 vi.mock('../gitCommitProposalPromptUtils', () => ({ getGitCommitProposalResponseChannel: vi.fn(), resolveGitCommitProposalPromptId: vi.fn() }));
 vi.mock('../codexQuestionDelivery', () => ({ deliverCodexQuestionAnswer: vi.fn(), configureCodexQuestionDelivery: vi.fn() }));
 vi.mock('../../SyncManager', () => ({ getSyncProvider: () => null }));
-vi.mock('@nimbalyst/runtime/ai/server/SessionStateManager', () => ({
-  getSessionStateManager: () => ({ isSessionActive: (id: string) => h.runningTurns.has(id) }),
-}));
 vi.mock('../../RepositoryManager', () => ({
   getQueuedPromptsStore: () => ({
     get: async (id: string) => h.queued.get(id) ?? null,
-    create: async (row: { id: string; sessionId: string; prompt: string }) => { h.queued.set(row.id, row); return row; },
+    create: async (row: { id: string; sessionId: string; prompt: string }) => {
+      if (h.failWrites) throw new Error('fixture: write failed');
+      h.queued.set(row.id, { ...row, status: 'pending' }); return row;
+    },
+    listPending: async (sessionId: string) => [...h.queued.values()].filter((row) => row.sessionId === sessionId && row.status === 'pending'),
+    claim: async (id: string) => {
+      const row = h.queued.get(id);
+      if (row?.status !== 'pending') return null;
+      row.status = 'executing';
+      return h.raced.has(id) ? null : row;
+    },
+    complete: async (id: string) => { const row = h.queued.get(id); if (row) row.status = 'completed'; },
+    delete: async (id: string) => { h.queued.delete(id); },
+    releaseClaim: async (id: string) => {
+      if (h.failWrites) throw new Error('fixture: write failed');
+      const row = h.queued.get(id);
+      if (row?.status === 'executing') row.status = 'pending';
+    },
   }),
 }));
 
 import { registerSessionPromptResponseHandler } from '../../../ipc/sessionPromptResponseHandler';
 import { registerAskUserQuestionAnswerHandler } from '../ipc/registerAskUserQuestionAnswerHandler';
-import { configureRequestUserInputResume } from '../requestUserInputOrphanedAnswer';
+import { configureRequestUserInputResume, LATE_ANSWER_PREAMBLE, takeLateAnswersForRunningTurn } from '../requestUserInputOrphanedAnswer';
 import { registerInteractivePromptHandlers } from '../ipc/registerInteractivePromptHandlers';
 import { clearLiveInteractivePrompt, noteLiveInteractivePrompt } from '../../../mcp/tools/interactivePromptLiveness';
 import { openPrompt } from '../openPromptRegistry';
 import { setSessionPendingPrompt } from '../pendingPromptPersistence';
+import { getSessionStateManager } from '@nimbalyst/runtime/ai/server/SessionStateManager';
 
 let n = 0;
 let sid = '';
+const drive = vi.fn(async () => ({ kind: 'deferred', reason: 'session-busy' }));
 
 beforeEach(() => {
   sid = `routing-${++n}`;
   h.rows.length = 0;
   h.queued.clear();
-  h.runningTurns.clear();
-  h.drives.length = 0;
+  h.raced.clear();
   h.provider = 'claude-code';
   h.providerInstance = undefined;
   h.ipcMain.removeAllListeners();
@@ -103,7 +119,7 @@ const respondToForm = (promptId: string) => {
 };
 
 const answerQuestion = (sendMessageHandler: () => unknown, questionId: string) => {
-  registerAskUserQuestionAnswerHandler({ sendMessageHandler } as any);
+  registerAskUserQuestionAnswerHandler({ sendMessageHandler, publishQueueStateToSync: vi.fn(async () => {}), driveQueuedPrompts: drive } as any);
   return h.handlers.get('claude-code:answer-question')!({}, { questionId, answers: { Q: 'stale' }, sessionId: sid });
 };
 
@@ -171,82 +187,132 @@ describe('an answer for a card with no live waiter', () => {
   });
 });
 
-// agy (Gemini) ends an MCP tool call after 3 minutes and its model carries on
-// without the answer. The card stays open, so the answer usually arrives while
-// that turn is still running; resuming there would cut the turn off.
-describe('a Gemini answer given after agy stopped waiting', () => {
-  beforeEach(() => { h.provider = 'antigravity-gemini-agent'; });
+// 2026-11-07: an answer for a card left over from an earlier process arrived
+// while the lead was mid-turn with no other card open. The auto-resume replaced
+// the running turn, and Claude Code padded the cut-off turn with a synthetic
+// "No response requested." reply that the agent took for its own.
+describe('an answer with no live waiter while the lead turn is running', () => {
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  const endTurn = async () => {
+    if (getSessionStateManager().getSessionState(sid)) await getSessionStateManager().endSession(sid);
+  };
 
-  it('waits for the running turn to end instead of replacing it', async () => {
-    h.runningTurns.add(sid);
-    const resume = vi.fn(async () => undefined);
-    configureRequestUserInputResume(resume);
+  it.each([
+    ['the turn is running', async () => { await getSessionStateManager().startSession({ sessionId: sid, workspacePath: '/ws' }); }],
+    ['the provider is about to start its own turn', async () => { h.providerInstance = { isLeadBusy: () => true }; }],
+  ])('queues a question answer instead of resuming when %s', async (_label, arrange) => {
+    await arrange();
     const sendMessageHandler = vi.fn();
+    try {
+      expect(await answerQuestion(sendMessageHandler, 'toolu_old')).toEqual({ success: true });
+      await settle();
 
-    expect(await respondToForm('call_form')).toMatchObject({ success: true });
-    expect(await answerQuestion(sendMessageHandler, 'call_question')).toEqual({ success: true });
-    await new Promise((resolve) => setImmediate(resolve));
-
-    expect(resume).not.toHaveBeenCalled();
-    expect(sendMessageHandler).not.toHaveBeenCalled();
-    expect(h.rows.map((row) => row.toolUseId)).toEqual(['call_form', 'call_question']);
-    expect([...h.queued.values()].map((row) => row.prompt)).toEqual([
-      expect.stringContaining('"ok"'),
-      expect.stringMatching(/^\[Resuming after answering a question\]\s+Q: stale$/),
-    ]);
+      expect(sendMessageHandler).not.toHaveBeenCalled();
+      expect([...h.queued.values()]).toEqual([expect.objectContaining({
+        sessionId: sid,
+        prompt: '[Resuming after answering a question]\n\nQ: stale',
+        documentContext: { promptOrigin: 'interactive-question' },
+      })]);
+      // The turn may end before the row exists; the drive covers that.
+      expect(drive).toHaveBeenCalledWith(sid, '/ws', 'session-idle');
+    } finally {
+      await endTurn();
+    }
   });
 
-  it('asks the queue to deliver each answer after saving it', async () => {
-    // The turn can end while the answer is being saved. Its own end-of-turn
-    // queue check then finds nothing, and without a drive request of its own
-    // the saved answer would sit in the queue with its card already closed.
-    h.runningTurns.add(sid);
-    const drive = (sessionId: string, workspacePath: string) => {
-      h.drives.push({ sessionId, workspacePath, queued: h.queued.size });
-      return Promise.resolve({ kind: 'deferred' });
-    };
-    configureRequestUserInputResume(vi.fn(async () => undefined), undefined, drive);
-    registerAskUserQuestionAnswerHandler({
-      sendMessageHandler: vi.fn(),
-      publishQueueStateToSync: vi.fn(async () => undefined),
-      driveQueuedPrompts: drive,
-    } as any);
+  it('queues a form answer instead of resuming while the turn is running', async () => {
+    await getSessionStateManager().startSession({ sessionId: sid, workspacePath: '/ws' });
+    const resume = vi.fn(async () => undefined);
+    configureRequestUserInputResume(resume, vi.fn(async () => {}), drive);
+    try {
+      expect(await respondToForm('toolu_old')).toMatchObject({ success: true });
+      await settle();
 
-    expect(await respondToForm('call_form')).toMatchObject({ success: true });
-    expect(await h.handlers.get('claude-code:answer-question')!({}, { questionId: 'call_question', answers: { Q: 'late' }, sessionId: sid }))
-      .toEqual({ success: true });
-
-    expect(h.drives).toEqual([
-      { sessionId: sid, workspacePath: '/ws', queued: 1 },
-      { sessionId: sid, workspacePath: '/ws', queued: 2 },
-    ]);
+      expect(resume).not.toHaveBeenCalled();
+      expect([...h.queued.values()]).toEqual([expect.objectContaining({ sessionId: sid, prompt: expect.stringContaining('"ok"') })]);
+      expect(drive).toHaveBeenCalledWith(sid, '/ws');
+    } finally {
+      await endTurn();
+    }
   });
 
-  it('resumes the session with the answer once the turn is over', async () => {
-    const resume = vi.fn(async () => undefined);
-    configureRequestUserInputResume(resume);
-    const sendMessageHandler = vi.fn();
+  it('still resumes at once when nothing is running', async () => {
+    const sendMessageHandler = vi.fn(async () => undefined);
 
-    expect(await respondToForm('call_form')).toMatchObject({ success: true });
-    expect(await answerQuestion(sendMessageHandler, 'call_question')).toEqual({ success: true });
-    await new Promise((resolve) => setImmediate(resolve));
+    expect(await answerQuestion(sendMessageHandler, 'toolu_old')).toEqual({ success: true });
+    await settle();
 
-    expect(resume).toHaveBeenCalledWith(expect.objectContaining({ sessionId: sid, message: expect.stringContaining('"ok"') }));
     expect(sendMessageHandler).toHaveBeenCalledTimes(1);
     expect(h.queued.size).toBe(0);
   });
+});
 
-  it('leaves other providers resuming straight away', async () => {
-    h.provider = 'claude-code';
-    h.runningTurns.add(sid);
-    const resume = vi.fn(async () => undefined);
-    configureRequestUserInputResume(resume);
+// An hour-long turn would otherwise work on without the answer until it ends.
+// The runtime's PostToolBatch hook hands it to the turn at its next tool boundary.
+describe('a queued answer reaching the running turn at its next tool boundary', () => {
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  const status = () => Object.fromEntries([...h.queued.values()].map((row) => [row.id, row.status]));
 
-    expect(await respondToForm('call_form')).toMatchObject({ success: true });
-    await new Promise((resolve) => setImmediate(resolve));
+  it.each([
+    ['question', () => answerQuestion(vi.fn(), 'toolu_old'), 'Q: stale'],
+    ['form', () => { configureRequestUserInputResume(vi.fn(), vi.fn(async () => {}), drive); return respondToForm('toolu_old'); }, '"ok"'],
+  ])('hands over a %s answer once, completing it only after delivery', async (_label, answer, text) => {
+    await getSessionStateManager().startSession({ sessionId: sid, workspacePath: '/ws' });
+    try {
+      await answer();
+      await settle();
+      const [id] = Object.keys(status());
+      const claimed = vi.fn();
 
-    expect(resume).toHaveBeenCalledTimes(1);
-    expect(h.queued.size).toBe(0);
+      const batch = await takeLateAnswersForRunningTurn(sid, claimed);
+
+      expect(batch?.text.startsWith(`${LATE_ANSWER_PREAMBLE}\n\n`)).toBe(true);
+      expect(batch?.text).toContain(text);
+      expect(batch?.text).not.toContain('[Resuming after');
+      // Claimed, so the turn-end dispatch cannot take it meanwhile.
+      expect(status()).toEqual({ [id]: 'executing' });
+      expect(claimed).not.toHaveBeenCalled();
+
+      await batch!.settle(true);
+      expect(status()).toEqual({ [id]: 'completed' });
+      expect(claimed).toHaveBeenCalledWith(id);
+      expect(await takeLateAnswersForRunningTurn(sid)).toBeNull();
+    } finally {
+      await getSessionStateManager().endSession(sid);
+    }
+  });
+
+  it('puts an answer that did not reach the turn back in the queue for the turn end', async () => {
+    h.queued.set('answer-a', { id: 'answer-a', sessionId: sid, prompt: 'Q: a', documentContext: { promptOrigin: 'interactive-question' }, status: 'pending' });
+    const claimed = vi.fn();
+
+    await (await takeLateAnswersForRunningTurn(sid, claimed))!.settle(false);
+
+    expect([...h.queued.values()]).toEqual([expect.objectContaining({
+      id: 'answer-a', prompt: 'Q: a', documentContext: { promptOrigin: 'interactive-question' }, status: 'pending',
+    })]);
+    expect(claimed).not.toHaveBeenCalled();
+  });
+
+  // #1946 follow-up: returning an answer to the queue must never pass through a
+  // state where the row is gone, or a failed write loses what the user typed.
+  it('keeps an answer that did not reach the turn when returning it to the queue fails', async () => {
+    h.queued.set('answer-b', { id: 'answer-b', sessionId: sid, prompt: 'Q: b', documentContext: { promptOrigin: 'interactive-question' }, status: 'pending' });
+    h.failWrites = true;
+    try {
+      await (await takeLateAnswersForRunningTurn(sid))!.settle(false);
+    } finally { h.failWrites = false; }
+
+    expect(h.queued.get('answer-b')).toEqual(expect.objectContaining({ id: 'answer-b', prompt: 'Q: b' }));
+  });
+
+  it('leaves the user\'s own queued prompts, and an answer the turn-end dispatch claims first', async () => {
+    h.queued.set('user-1', { id: 'user-1', sessionId: sid, prompt: 'next task', status: 'pending' });
+    h.queued.set('answer-raced', { id: 'answer-raced', sessionId: sid, prompt: 'Q: a', status: 'pending' });
+    h.raced.add('answer-raced');
+
+    expect(await takeLateAnswersForRunningTurn(sid)).toBeNull();
+    expect(status()).toEqual({ 'user-1': 'pending', 'answer-raced': 'executing' });
   });
 });
 

@@ -14,6 +14,7 @@
 
 import {
   MCP_FIRST_PARTY_TOPOLOGY,
+  MCP_PROXY_ENDPOINT_PATH,
   MCP_EXTENSION_ENDPOINT_PREFIX,
   FIRST_PARTY_TOOL_TO_SERVER,
   MCP_CORE,
@@ -24,6 +25,7 @@ import {
 export type McpEndpointSelection =
   /** Legacy `/mcp`: the full first-party + all-extensions surface (migration). */
   | { kind: "legacy" }
+  | { kind: "proxy" }
   /** A first-party server endpoint (`/mcp/core`, `/mcp/trackers`, …). */
   | { kind: "firstParty"; configKey: string }
   /** A per-extension server endpoint (`/mcp/ext/<shortName>`). */
@@ -55,6 +57,7 @@ export function resolveMcpEndpoint(
   if (!isMcpEndpoint(pathname)) return null;
   const p = pathname as string;
 
+  if (p === MCP_PROXY_ENDPOINT_PATH) return { kind: "proxy" };
   if (p === "/mcp") return { kind: "legacy" };
 
   if (p.startsWith(MCP_EXTENSION_ENDPOINT_PREFIX)) {
@@ -122,13 +125,20 @@ export function applyCoreAlwaysLoadMeta<T extends NamedToolSchema>(
 }
 
 /**
- * Parse the `tools=a,b,c` endpoint query into an allowlist. Absent or empty
- * means "no restriction" so existing clients keep their full surface.
+ * An absent tools parameter preserves the full surface. An empty selection exposes no tools.
  */
 export function parseToolAllowlist(raw: unknown): ReadonlySet<string> | undefined {
-  if (typeof raw !== "string") return undefined;
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "string") return new Set();
   const names = raw.split(",").map((s) => s.trim()).filter(Boolean);
-  return names.length > 0 ? new Set(names) : undefined;
+  return new Set(names);
+}
+
+/** Repeated server= entries preserve exact server keys, including punctuation. */
+export function parseProxyServers(raw: unknown): ReadonlySet<string> | undefined {
+  if (raw === undefined) return undefined;
+  const keys = Array.isArray(raw) ? raw : [raw];
+  return new Set(keys.filter((key): key is string => typeof key === "string" && key.length > 0));
 }
 
 /** Keep only allowlisted tools; no allowlist keeps everything. */

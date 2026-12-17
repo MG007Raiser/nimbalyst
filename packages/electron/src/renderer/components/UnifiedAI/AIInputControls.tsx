@@ -191,6 +191,8 @@ export function AIInputControls({
               workspacePath={workspacePath}
               onInsert={onActionInsert}
               onLaunchNewSession={onLaunchActionInNewSession}
+              sessionProvider={currentProvider ?? provider}
+              sessionHasMessages={sessionHasMessages}
             />
           </span>
         </HelpTooltip>
@@ -198,6 +200,7 @@ export function AIInputControls({
       {/* Show token usage for all providers - displays "--" if no data yet */}
       <ContextUsageDisplay
         provider={currentProvider ?? provider}
+        model={currentModel}
         inputTokens={tokenUsage?.inputTokens || 0}
         outputTokens={tokenUsage?.outputTokens || 0}
         cacheReadInputTokens={tokenUsage?.cacheReadInputTokens || 0}

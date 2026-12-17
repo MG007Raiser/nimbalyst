@@ -1,269 +1,269 @@
+import type { AntigravityModelInfo, AntigravityServerManager } from './AntigravityServerManager';
+
+/** `apiProvider` value the language server reports for Google-served models. */
+const GOOGLE_API_PROVIDER = 'API_PROVIDER_GOOGLE_GEMINI';
+
 /**
- * Model catalog and CLI binary discovery for the `antigravity-gemini-agent`
- * provider, backed by the Antigravity CLI (`agy`).
+ * Oldest Flash generation still offered in the picker, as `[major, minor]`.
  *
- * Discovery runs `agy models`, which prints tab-separated `<modelId>\t<label>`
- * lines for the signed-in account. Effort-suffixed variants (e.g.
- * `gemini-4-neon-high`, `gemini-4-neon-xhigh`, `gemini-4-neon-medium`,
- * `gemini-4-neon-low`) are grouped into a single base model entry
- * (`gemini-4-neon`, "Gemini 4 Neon") while recording which effort tiers the
- * model supports — the user selects reasoning depth in Nimbalyst's effort
- * control rather than picking from four duplicate rows per model.
+ * The backend retires Flash generations well before the language server stops
+ * listing them: `gemini-3-flash-agent` is still in `GetAvailableModels` (as
+ * "Gemini 3.5 Flash (High)") on Antigravity 2.12.2, but a turn against it now
+ * fails with "Gemini 3.5 Flash is no longer available. Please switch to Gemini
+ * 3.7 Flash in the latest version of Antigravity." -- #1519. Entitlement does
+ * not catch this either; the account is still entitled to a model the backend
+ * refuses to serve. So the catalog alone cannot be trusted and the floor has
+ * to be explicit.
  *
- * Antigravity also fronts third-party models (Anthropic, OpenAI). This is the
- * Gemini provider, so only `gemini-*` entries are surfaced here.
+ * A floor rather than a fixed list so the next generation is picked up without
+ * a code change: when 3.9 Flash lands, discovery offers it and only the
+ * retired tiers stay hidden.
  */
+const MIN_FLASH_GENERATION: readonly [major: number, minor: number] = [3, 7];
 
-import { execFile } from 'child_process';
-import { existsSync } from 'fs';
-import os from 'os';
-import path from 'path';
-import type { EffortLevel } from '../../effortLevels';
-import { scrubProviderApiKeys } from '../../providerApiKeyScrub';
+/**
+ * Matches the Flash agent labels and nothing else.
+ *
+ * Anchored on both ends deliberately. The catalog also carries "Gemini 3.5
+ * Flash Lite" and "Gemini 3.1 Flash Image", which are different products that
+ * happen to share the prefix -- an unanchored match would drag them in.
+ */
+const FLASH_LABEL = /^Gemini (\d+)(?:\.(\d+))? Flash(?: \((?:High|Medium|Low|XHigh)\))?$/;
 
-const AGY_EFFORT_SUFFIXES = ['low', 'medium', 'high', 'xhigh'] as const;
-export type AgyEffortLevel = (typeof AGY_EFFORT_SUFFIXES)[number];
+/** Non-agent Google products that can appear in `GetAvailableModels`. */
+const NON_AGENT_MODEL_LABEL = /\b(?:Image|Imagen|Lite|Embedding|Audio|TTS|Speech|Video|Veo|Live)\b/i;
+const NON_AGENT_MODEL_KEY = /(?:^|[-_])(?:image|imagen|lite|embedding|audio|tts|speech|video|veo|live|tab)(?:$|[-_])/i;
 
-const AGY_EFFORT_SUFFIX_RE = /^(.+)-(low|medium|high|xhigh)$/i;
-const DISPLAY_EFFORT_SUFFIX_RE = /\s*\((?:Low|Medium|High|XHigh|Extra)\)\s*$/i;
-
-export interface AgyModelEntry {
-  /** Base model id without effort suffix (e.g. `gemini-4-neon`). */
-  key: string;
-  /** Human-readable model name without the trailing effort tag. */
-  displayName: string;
-  /** Effort tiers advertised by `agy` for this model (empty if fixed/unconfigurable). */
-  supportedEfforts: AgyEffortLevel[];
+/**
+ * Generation of a Flash agent label as `[major, minor]`, or null when the
+ * label is not a Flash agent at all.
+ */
+function flashGeneration(displayName: string): [number, number] | null {
+  const match = FLASH_LABEL.exec(displayName);
+  if (!match) return null;
+  return [Number(match[1]), match[2] === undefined ? 0 : Number(match[2])];
 }
 
-/** Fallback default model when `agy` has not been queried yet or cannot be reached. */
-export const DEFAULT_GEMINI_MODEL_KEY = 'gemini-4-neon';
+/**
+ * True when `displayName` is a Flash agent at or above `MIN_FLASH_GENERATION`.
+ *
+ * Compared component-wise rather than as a decimal so a future "Gemini 3.10
+ * Flash" sorts after 3.9 instead of before 3.2.
+ */
+export function isOfferedFlashModel(displayName: string): boolean {
+  const generation = flashGeneration(displayName);
+  if (!generation) return false;
+  const [major, minor] = generation;
+  const [minMajor, minMinor] = MIN_FLASH_GENERATION;
+  return major !== minMajor ? major > minMajor : minor >= minMinor;
+}
 
-const DEFAULT_FALLBACK_ENTRY: AgyModelEntry = Object.freeze({
-  key: DEFAULT_GEMINI_MODEL_KEY,
-  displayName: 'Gemini 4 Neon',
-  supportedEfforts: ['low', 'medium', 'high', 'xhigh'] as AgyEffortLevel[],
-});
+/**
+ * True when a Google catalog model should be offered in the picker.
+ *
+ * Accepts current/future Flash agent tiers (`>= MIN_FLASH_GENERATION`) as well
+ * as top-tier non-Flash Gemini models (e.g. Gemini 4 Hydrogen/Carbon/Neon,
+ * Gemini Pro), while still rejecting retired Flash tiers (#1519), unlabelled
+ * internal slots, and non-agent products such as Image/Lite/Embedding models.
+ */
+export function isOfferedGeminiModel(displayName: string, key = ''): boolean {
+  const trimmed = displayName.trim();
+  if (!trimmed) return false;
+  if (/\bFlash\b/i.test(trimmed)) return isOfferedFlashModel(trimmed);
+  if (!/^Gemini\s+\S/i.test(trimmed)) return false;
+  if (NON_AGENT_MODEL_LABEL.test(trimmed) || NON_AGENT_MODEL_KEY.test(key)) return false;
+  return true;
+}
 
-const discoveredEffortsByModel = new Map<string, AgyEffortLevel[]>();
+// A picker opened before the server starts cannot know a concrete model ID.
+export const DEFAULT_GEMINI_MODEL_KEY = 'flash-auto';
+const desktopDefault = { key: DEFAULT_GEMINI_MODEL_KEY, displayName: 'Gemini (Desktop default)' };
+const SAVED_FLASH_KEY = /^gemini-(\d+(?:\.\d+)?)-flash-(high|medium|low)$/;
 
 /**
  * Strip the `antigravity-gemini-agent:` namespace off a stored model id.
- * Callers may pass either the namespaced form or a bare key.
+ *
+ * The host persists the namespaced form; the language server only knows the
+ * bare key. Callers may hand us either.
  */
 export function bareGeminiModelKey(raw: string | undefined | null): string {
   if (!raw) return DEFAULT_GEMINI_MODEL_KEY;
-  const trimmed = raw.trim();
-  if (!trimmed) return DEFAULT_GEMINI_MODEL_KEY;
-  return trimmed.includes(':') ? trimmed.split(':').slice(1).join(':') : trimmed;
+  return raw.includes(':') ? raw.split(':').slice(1).join(':') : raw;
+}
+
+interface GeminiAccountModels {
+  configured: ReadonlySet<string>;
+  disabled: ReadonlySet<string>;
+  labels: ReadonlyMap<string, string>;
 }
 
 /**
- * Split an effort-suffixed Antigravity model id (e.g. `gemini-4-neon-high`)
- * into its base model id and effort level. Models without a trailing effort
- * suffix return `{ baseModel, effort: undefined }`.
+ * Filter the language server's model catalog down to pickable Google Gemini
+ * agent models. Newer servers advertise a unified Flash slot via `tieredFlash`;
+ * all other models are gated on account entitlement (`clientModelConfigs`),
+ * enabled status, and `isOfferedGeminiModel`.
  */
-export function splitGeminiModelEffort(modelKey: string): {
-  baseModel: string;
-  effort?: AgyEffortLevel;
-} {
-  const match = AGY_EFFORT_SUFFIX_RE.exec(modelKey.trim());
-  if (!match) {
-    return { baseModel: modelKey.trim() };
-  }
-  return {
-    baseModel: match[1],
-    effort: match[2].toLowerCase() as AgyEffortLevel,
-  };
-}
-
-/**
- * Group raw ACP or `agy models` entries into unique Gemini base models,
- * preserving the vendor's ordering and collecting each model's offered effort
- * tiers. Non-Gemini vendor models (Claude, GPT) are excluded.
- */
-export function groupAgyModels(
-  rawModels: ReadonlyArray<{ modelId: string; name?: string }>,
-): AgyModelEntry[] {
-  const byBase = new Map<string, AgyModelEntry>();
-
-  for (const item of rawModels) {
-    const rawId = item.modelId?.trim();
-    if (!rawId || !rawId.toLowerCase().startsWith('gemini-')) continue;
-
-    const { baseModel, effort } = splitGeminiModelEffort(rawId);
-    const rawName = (item.name ?? '').trim();
-    const cleanName = rawName
-      ? (effort ? rawName.replace(DISPLAY_EFFORT_SUFFIX_RE, '').trim() : rawName)
-      : baseModel;
-
-    let entry = byBase.get(baseModel);
-    if (!entry) {
-      entry = {
-        key: baseModel,
-        displayName: cleanName || baseModel,
-        supportedEfforts: [],
-      };
-      byBase.set(baseModel, entry);
-    }
-
-    if (effort && !entry.supportedEfforts.includes(effort)) {
-      entry.supportedEfforts.push(effort);
+export function selectGeminiModels(
+  catalog: Map<string, AntigravityModelInfo>,
+  entitledEnums: ReadonlySet<string>,
+  disabledEnums: ReadonlySet<string> = new Set(),
+  entitledLabels: ReadonlyMap<string, string> = new Map(),
+): Array<{ key: string; displayName: string }> {
+  const enumsWithOwnLabel = new Set<string>();
+  for (const info of catalog.values()) {
+    if (info.enum && (info.tieredFlash || info.displayName.trim())) {
+      enumsWithOwnLabel.add(info.enum);
     }
   }
 
-  return Array.from(byBase.values());
+  const out: Array<{ key: string; displayName: string }> = [];
+  for (const info of catalog.values()) {
+    if (info.apiProvider !== GOOGLE_API_PROVIDER || !info.enum || info.disabled || disabledEnums.has(info.enum)) continue;
+    const ownName = info.displayName.trim();
+    if (info.tieredFlash) {
+      const version = /^gemini-(\d+(?:\.\d+)?)-flash-tiered$/.exec(info.key)?.[1];
+      const displayName = ownName || entitledLabels.get(info.enum) || (version ? `Gemini ${version} Flash` : 'Gemini Flash');
+      if (version && !isOfferedFlashModel(`Gemini ${version} Flash`)) continue;
+      out.push({ key: info.key, displayName });
+    } else if (!entitledEnums.size) {
+      // Entitlement unknown (GetUserStatus failed or listed nothing): nothing
+      // says which non-Flash models this account may use, so offer only the
+      // current Flash agent, as before #2068.
+      if (isOfferedFlashModel(ownName)) out.push({ key: info.key, displayName: ownName });
+    } else if (entitledEnums.has(info.enum)) {
+      const displayName = ownName || (enumsWithOwnLabel.has(info.enum) ? '' : (entitledLabels.get(info.enum) ?? ''));
+      if (!isOfferedGeminiModel(displayName, info.key)) continue;
+      out.push({ key: info.key, displayName });
+    }
+  }
+  return out.sort((a, b) => a.displayName.localeCompare(b.displayName, 'en', { numeric: true }));
+}
+
+function accountModels(userStatus: unknown): GeminiAccountModels {
+  const configured = new Set<string>();
+  const disabled = new Set<string>();
+  const labels = new Map<string, string>();
+  const configs = (userStatus as {
+    cascadeModelConfigData?: {
+      clientModelConfigs?: Array<{
+        modelOrAlias?: { model?: string };
+        label?: string;
+        disabled?: boolean;
+      }>;
+    };
+  } | null)?.cascadeModelConfigData?.clientModelConfigs;
+  for (const config of Array.isArray(configs) ? configs : []) {
+    const model = config?.modelOrAlias?.model;
+    if (!model) continue;
+    configured.add(model);
+    if (config.disabled) disabled.add(model);
+    const label = typeof config.label === 'string' ? config.label.trim() : '';
+    if (label) labels.set(model, label);
+  }
+  return { configured, disabled, labels };
+}
+
+export function isDesktopFlashSelection(key: string): boolean {
+  return key === DEFAULT_GEMINI_MODEL_KEY || SAVED_FLASH_KEY.test(key);
 }
 
 /**
- * Parse stdout from `agy models`:
+ * Resolve a cold-start default or a missing saved Flash tier against today's
+ * account catalog.
  *
- * ```
- * gemini-4-neon-high\tGemini 4 Neon (High)
- * gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)
- * gemini-pro-orchestrator-neon\tOrchestrator (Neon)
- * ```
+ * A saved Flash tier only upgrades to an equal-or-newer Flash generation.
+ * The cold-start default prefers Flash when available. When the account
+ * entitles only non-Flash models it takes the first offered model in the
+ * account's own `clientModelConfigs` order, the order Antigravity lists them
+ * in, rather than guessing from names or effort suffixes.
  */
-export function parseAgyModelsOutput(output: string): AgyModelEntry[] {
-  const rawModels: Array<{ modelId: string; name: string }> = [];
+export function resolveDesktopFlashSelection(key: string, catalog: Map<string, AntigravityModelInfo>, userStatus: unknown): string | undefined {
+  const { configured, disabled, labels } = accountModels(userStatus);
+  const saved = SAVED_FLASH_KEY.exec(key);
+  const allChoices = selectGeminiModels(catalog, configured, disabled, labels)
+    .sort((a, b) => b.displayName.localeCompare(a.displayName, 'en', { numeric: true }));
 
-  for (const rawLine of output.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || /^fetching\b/i.test(line)) continue;
+  const flashChoices = allChoices.filter(({ key: modelKey, displayName }) => {
+    const isFlash = catalog.get(modelKey)?.tieredFlash || isOfferedFlashModel(displayName);
+    if (!isFlash) return false;
+    if (!saved) return true;
+    const version = FLASH_LABEL.exec(displayName);
+    if (!version) return false;
+    const generation = version[2] ? version[1] + '.' + version[2] : version[1];
+    return generation.localeCompare(saved[1], 'en', { numeric: true }) >= 0;
+  });
 
-    const tabIdx = line.indexOf('\t');
-    if (tabIdx > 0) {
-      const modelId = line.slice(0, tabIdx).trim();
-      const name = line.slice(tabIdx + 1).trim();
-      if (modelId && !/\s/.test(modelId)) {
-        rawModels.push({ modelId, name });
-      }
-      continue;
-    }
+  // Preserve the selected effort on older servers. A unified slot lets Google select the effort.
+  const effort = saved?.[2] ?? 'medium';
+  const pickPreferred = (choices: Array<{ key: string; displayName: string }>) =>
+    choices.find(m => m.key.endsWith('-' + effort))
+    ?? choices.find(m => catalog.get(m.key)?.tieredFlash)
+    ?? (saved ? undefined : choices[0]);
 
-    // Fallback: two or more spaces separating id and label.
-    const spaced = /^(\S+)\s{2,}(.+)$/.exec(line);
-    if (spaced) {
-      rawModels.push({ modelId: spaced[1], name: spaced[2].trim() });
-    }
+  const flash = pickPreferred(flashChoices);
+  if (flash) return catalog.get(flash.key)?.enum;
+  if (saved) return undefined;
+  const offeredEnums = new Set(allChoices.map(m => catalog.get(m.key)?.enum));
+  for (const model of configured) {
+    if (!disabled.has(model) && offeredEnums.has(model)) return model;
   }
-
-  return groupAgyModels(rawModels);
+  return undefined;
 }
 
-/**
- * Record discovered model effort tiers in memory so effort clamping can reflect
- * what the live `agy` CLI reported.
- */
-export function recordDiscoveredAgyModels(entries: ReadonlyArray<AgyModelEntry>): void {
-  for (const entry of entries) {
-    discoveredEffortsByModel.set(entry.key.toLowerCase(), [...entry.supportedEfforts]);
-  }
-}
+type GeminiModelChoice = { key: string; displayName: string };
+
+/** The last list a server answered with, per server manager. */
+const lastDiscovered = new WeakMap<AntigravityServerManager, GeminiModelChoice[]>();
+/** When a discovery-triggered start last failed, per server manager. */
+const lastFailedStart = new WeakMap<AntigravityServerManager, number>();
+/** A failed start (not installed, not signed in, version gate) is not retried on every request. */
+const FAILED_START_RETRY_MS = 5 * 60_000;
 
 /**
- * Return the highest discovered effort tier for a Gemini model, if known.
+ * The account's pickable Gemini models.
+ *
+ * Asks the running language server when there is one; never starts one (D14,
+ * #1895). Without a server, or when the server fails to answer, it returns
+ * the last list a server gave, and the version-independent desktop default
+ * before any server has answered. A successful but empty catalog has no
+ * pickable desktop model.
  */
-export function getDiscoveredGeminiEffortCeiling(modelKey: string): EffortLevel | undefined {
-  const { baseModel } = splitGeminiModelEffort(bareGeminiModelKey(modelKey));
-  const efforts = discoveredEffortsByModel.get(baseModel.toLowerCase());
-  if (!efforts || efforts.length === 0) return undefined;
-  const rank: Record<AgyEffortLevel, number> = { low: 0, medium: 1, high: 2, xhigh: 3 };
-  return [...efforts].sort((a, b) => rank[b] - rank[a])[0];
-}
-
-/**
- * Resolve the `agy` CLI binary across standard install locations and PATH.
- * Returns null when no executable is found.
- */
-export function resolveAgyBinaryPath(options?: {
-  enhancedPath?: string | null;
-  platform?: NodeJS.Platform;
-  env?: NodeJS.ProcessEnv;
-  homeDir?: string;
-  fileExists?: (candidate: string) => boolean;
-}): string | null {
-  const platform = options?.platform ?? process.platform;
-  const env = options?.env ?? process.env;
-  const home = options?.homeDir ?? os.homedir();
-  const check = options?.fileExists ?? existsSync;
-  const exeName = platform === 'win32' ? 'agy.exe' : 'agy';
-
-  const candidates: string[] = [];
-
-  if (platform === 'win32') {
-    const localAppData = env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
-    candidates.push(
-      path.join(localAppData, 'agy', 'bin', exeName),
-      path.join(home, '.agy', 'bin', exeName),
-      path.join(home, '.local', 'bin', exeName),
-    );
-  } else {
-    candidates.push(
-      path.join(home, '.agy', 'bin', exeName),
-      path.join(home, '.local', 'bin', exeName),
-      '/opt/homebrew/bin/agy',
-      '/usr/local/bin/agy',
-    );
-  }
-
-  const searchPath = options?.enhancedPath || env.PATH || '';
-  const delimiter = platform === 'win32' ? ';' : ':';
-  for (const entry of searchPath.split(delimiter)) {
-    const trimmed = entry.trim().replace(/^"(.*)"$/, '$1');
-    if (trimmed) {
-      candidates.push(path.join(trimmed, exeName));
-    }
-  }
-
-  for (const candidate of candidates) {
-    try {
-      if (check(candidate)) return candidate;
-    } catch {
-      // Unreadable path -- keep searching.
-    }
-  }
-
-  return null;
-}
-
-/**
- * Discover Gemini models from the `agy models` CLI command, falling back to the
- * default entry if `agy` is missing, signed out, or times out.
- */
-export async function discoverAgyModels(options?: {
-  command?: string | null;
-  env?: Record<string, string>;
-  timeoutMs?: number;
-}): Promise<AgyModelEntry[]> {
-  const command = options?.command || resolveAgyBinaryPath({ enhancedPath: options?.env?.PATH }) || (process.platform === 'win32' ? 'agy.exe' : 'agy');
-  const env = scrubProviderApiKeys({ ...process.env, ...(options?.env ?? {}) });
-
+export async function discoverGeminiModels(server: AntigravityServerManager): Promise<GeminiModelChoice[]> {
+  const fallback = () => lastDiscovered.get(server) ?? [desktopDefault];
   try {
-    const stdout = await new Promise<string>((resolve, reject) => {
-      execFile(
-        command,
-        ['models'],
-        {
-          timeout: options?.timeoutMs ?? 10_000,
-          encoding: 'utf8',
-          windowsHide: true,
-          env,
-        },
-        (error, out) => {
-          if (error) reject(error);
-          else resolve(out ?? '');
-        },
-      );
-    });
-    const models = parseAgyModelsOutput(stdout);
-    if (models.length > 0) {
-      recordDiscoveredAgyModels(models);
-      return models;
-    }
+    const endpoint = await server.findRunningEndpoint();
+    if (!endpoint) return fallback();
+    const [catalog, userStatus] = await Promise.all([
+      server.getAvailableModels(endpoint),
+      server.getUserStatus(endpoint).catch(() => null),
+    ]);
+    const { configured, disabled, labels } = accountModels(userStatus);
+    const models = selectGeminiModels(catalog, configured, disabled, labels);
+    lastDiscovered.set(server, models);
+    return models;
   } catch {
-    // CLI missing, signed out, or unreachable -- fall back to default entry.
+    return fallback();
   }
+}
 
-  return [DEFAULT_FALLBACK_ENTRY];
+/**
+ * Start the language server in the background so the next catalog read lists
+ * the account's models. Only for an explicit request that shows interest in
+ * Gemini's models: opening the model menu or the Gemini settings page (D14,
+ * #1895). The model list only comes from the language server, so this is the
+ * only way to show it before a session has started.
+ *
+ * Goes through ensureRunning(), exactly as a session does (attach to an IDE
+ * hub, else spawn the shared standalone server, which registers its own exit
+ * cleanup there). Single-flight through ensureRunning; a failed start is not
+ * retried for FAILED_START_RETRY_MS. Never waits.
+ */
+export function startGeminiServerForDiscovery(server: AntigravityServerManager): void {
+  if (server.currentEndpoint()) return;
+  const failedAt = lastFailedStart.get(server);
+  if (failedAt !== undefined && Date.now() - failedAt < FAILED_START_RETRY_MS) return;
+  server.ensureRunning().then(
+    () => lastFailedStart.delete(server),
+    () => lastFailedStart.set(server, Date.now()),
+  );
 }
