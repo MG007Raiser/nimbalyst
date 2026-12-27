@@ -26,6 +26,7 @@ import {
 import { CLAUDE_CODE_SAFE_FALLBACK_MODEL } from '@nimbalyst/runtime/ai/modelConstants';
 import { GeminiCodingAgentProvider } from '@nimbalyst/runtime/ai/server/providers/GeminiCodingAgentProvider';
 import { reconcileClaudeCodeModels } from './claudeCodeModelReconcile';
+import { onClaudeAgentModelCatalogChanged, refreshClaudeAgentModelCatalog } from './claudeAgentModelCatalogLoader';
 import { getSessionStateManager } from '@nimbalyst/runtime/ai/server/SessionStateManager';
 import { parseContextUsageMessage } from '@nimbalyst/runtime/ai/server/utils/contextUsage';
 import { resolveSessionEffortLevel, resolveThinkingMode } from '@nimbalyst/runtime/ai/server/effortLevels';
@@ -139,8 +140,7 @@ const CROSS_SESSION_WORKFLOW_CATALOGS: Partial<
     skills: [],
   }),
   // agy's catalog includes the workspace's own skills, so it is cached and
-  // read per workspace. Only consulted for `agy/*` models (see
-  // resolveProviderWorkflowCatalog), never for the language-server models.
+  // read per workspace.
   'antigravity-gemini-agent': (workspacePath) => {
     const details = GeminiCodingAgentProvider.getCachedSlashCommandDetails(workspacePath);
     return {
@@ -1430,6 +1430,18 @@ export class AIService {
     registerModelHandlers(ctx);
     registerProjectSettingsHandlers(ctx);
     registerExtensionChatHandlers(ctx);
+
+    // The Claude Agent model list comes from the SDK. When it changes, enable
+    // the models it added (same rule as a newly shipped variant) and tell open
+    // model menus and the paired mobile apps to re-read.
+    onClaudeAgentModelCatalogChanged(() => {
+      this.reconcileClaudeCodeModelList();
+      this.cachedNormalizedProviderSettings = null;
+      ModelRegistry.notifyCatalogChanged('claude-code');
+      ModelRegistry.notifyCatalogChanged('claude-code-cli');
+      scheduleMobileSettingsSync();
+    });
+    void refreshClaudeAgentModelCatalog();
   }
 
   private createToolHandler(webContents: Electron.WebContents, documentContext?: DocumentContext, sessionId?: string, workspaceId?: string): ToolHandler {

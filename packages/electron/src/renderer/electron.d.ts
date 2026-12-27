@@ -496,10 +496,11 @@ interface ElectronAPI {
     getPendingCount: (workspacePath: string) => Promise<number>;
     getPendingCountForSession: (workspacePath: string, sessionId: string) => Promise<number>;
     getPendingFilesForSession: (workspacePath: string, sessionId: string) => Promise<string[]>;
-    clearAllPending: (workspacePath: string) => Promise<void>;
-    clearPendingForSession: (workspacePath: string, sessionId: string) => Promise<void>;
+    clearAllPending: (workspacePath: string) => Promise<import('../shared/ipc/bulkReview').BulkReviewResult>;
+    clearPendingForSession: (workspacePath: string, sessionId: string) => Promise<import('../shared/ipc/bulkReview').BulkReviewResult>;
+    onBulkReview: (callback: (request: import('../shared/ipc/bulkReview').ReviewRequest) => Promise<import('../shared/ipc/bulkReview').ReviewResponse>) => () => void;
     onPendingCountChanged: (callback: (data: { workspacePath: string; count: number }) => void) => () => void;
-    onPendingCleared: (callback: (data: { workspacePath: string; sessionId?: string; clearedFiles: string[] }) => void) => () => void;
+    onPendingCleared: (callback: (data: import('../shared/ipc/bulkReview').PendingCleared) => void) => () => void;
   };
 
   // Session operations
@@ -567,8 +568,8 @@ interface ElectronAPI {
   }>>;
   aiSaveSettings: (settings: any) => Promise<void>;
   aiTestConnection: (provider: string, workspacePath?: string) => Promise<any>;
-  aiGetModels: (options?: { startGeminiServer?: boolean }) => Promise<{ success: boolean; models: any[]; grouped: Record<string, any[]> }>;
-  aiGetAllModels: (options?: { startGeminiServer?: boolean }) => Promise<any>;
+  aiGetModels: () => Promise<{ success: boolean; models: any[]; grouped: Record<string, any[]> }>;
+  aiGetAllModels: () => Promise<any>;
   aiClearModelCache: () => Promise<void>;
   aiRefreshSessionProvider: (sessionId: string) => Promise<void>;
   openCodeModelCatalogGet: (
@@ -704,6 +705,7 @@ interface ElectronAPI {
     getFtsIndexStatus: (workspaceId: string) => Promise<{ indexExists: boolean; messageCount: number; error?: string }>;
     buildFtsIndex: () => Promise<{ success: boolean; error?: string }>;
     // Canonical transcript queries
+    setTranscriptHeld: (workspacePath: string, sessionId: string, held: boolean) => void;
     listUserPrompts: (workspacePath: string, limit?: number) => Promise<{ success: boolean; prompts: any[] }>;
     // Transcript peek (lazy-loaded tail messages for preview)
     getTailMessages: (sessionId: string, count?: number) => Promise<any[]>;

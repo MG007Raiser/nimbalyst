@@ -73,14 +73,19 @@ import { DocumentModelRegistry } from './services/document-model/DocumentModelRe
 import {
   addWorkstreamFileAtom,
   addWorkstreamTrackerAtom,
+  mcpAppResource,
+  openWorkstreamResourceAtom,
   workstreamStateAtom,
 } from './store/atoms/workstreamState';
 import {
   addSessionFullAtom,
+  selectedActiveSessionIdAtom,
   setSelectedWorkstreamAtom,
   initSessionList,
 } from './store/atoms/sessions';
 import { sessionTreeRootId } from './components/AgenticCoding/sessionTreeModel';
+import { MCP_APP_TAB_NAVIGATE, MCP_APP_TAB_OPEN, type McpAppCall, type McpAppTabOpenDetail } from '../shared/mcpAppDisplay';
+import { moveMcpAppToTab } from './services/mcpAppDisplays';
 import {
   initAgentBrowserTabListeners,
   parseAgentBrowserTabPath,
@@ -128,15 +133,13 @@ import { initWorkspaceStatePruner } from './store/workspaceStatePruner';
 import { initActionPromptListeners } from './store/listeners/actionPromptListeners';
 import { initAiCommandListeners } from './store/listeners/aiCommandListeners';
 import { initAppCommandListeners } from './store/listeners/appCommandListeners';
-import { initClaudeUsageListeners } from './store/listeners/claudeUsageListeners';
+import { initProviderUsageListeners } from './store/listeners/providerUsageListeners';
 import { initPromptSuggestionListeners } from './store/listeners/promptSuggestionListeners';
 import { initApiRetryListeners } from './store/listeners/apiRetryListeners';
 import { initClaudeCliTerminalListeners } from './store/listeners/claudeCliTerminalListeners';
 import { initWindowFocusListeners } from './store/listeners/windowFocusListeners';
 import { initRailProjectListeners } from './store/listeners/railProjectListeners';
 import { initProjectMoveListeners } from './store/listeners/projectMoveListeners';
-import { initCodexUsageListeners } from './store/listeners/codexUsageListeners';
-import { initGeminiUsageListeners } from './store/listeners/geminiUsageListeners';
 import { initModelCatalogListeners } from './store/listeners/modelCatalogListeners';
 import { initFileOpenListeners } from './store/listeners/fileOpenListeners';
 import { initFileChangeListeners } from './store/listeners/fileChangeListeners';
@@ -161,6 +164,7 @@ import { initPermissionListeners } from './store/listeners/permissionListeners';
 import { initSoundListeners } from './store/listeners/soundListeners';
 import { initStytchAuthListeners } from './store/listeners/stytchAuthListeners';
 import { initSyncListeners } from './store/listeners/syncListeners';
+import { initRemoteHostListeners } from './store/listeners/remoteHostListeners';
 import { DatabaseMaintenanceNotice } from './components/DatabaseMaintenanceNotice';
 import { initDbMigrationListeners } from './store/listeners/dbMigrationListeners';
 import { initOpenAICodexAuthListeners } from './store/listeners/openAICodexAuthListeners';
@@ -230,6 +234,7 @@ import { registerCodeExcerptHost } from './plugins/registerCodeExcerptHost';
 import { registerTransclusionHost } from './plugins/registerTransclusionHost';
 import { registerActionButtonHost } from './plugins/registerActionButtonHost';
 import { registerPageKnowledgePlugin } from './plugins/registerPageKnowledgePlugin';
+import { registerRunSheetHost } from './plugins/registerRunSheetHost';
 import { registerExtensionSystem, setExtensionWorkspacePath } from './plugins/registerExtensionSystem';
 import { SettingsView } from './components/Settings/SettingsView';
 import type { SettingsCategory } from './components/Settings/SettingsSidebar';
@@ -257,7 +262,16 @@ import {
 } from './extensions/panels';
 import { registerBuiltinCustomEditors } from './components/CustomEditors/registerBuiltinCustomEditors';
 import { setStorageBackend, getExtensionEditorAPI } from '@nimbalyst/runtime';
-import { store, editorDirtyAtom, makeEditorKey } from '@nimbalyst/runtime/store';
+import { store } from '@nimbalyst/runtime/store';
+import { leaveHostSessionViewAtom, selectedHostSessionAtom } from './store/atoms/hostSessions';
+import { isHostSessionKey } from '../shared/hostSessionKey';
+import {
+  hasUnsavedWindowChanges,
+  listWindowEditorTabs,
+  runUnsavedCloseFlow,
+  saveDirtyWindowTabs,
+} from './utils/windowEditedState';
+import { useCloseRequestOnce } from './hooks/useCloseRequestOnce';
 import { extensionPanelAIContextAtom } from './store/atoms/extensionPanels';
 import { setDiffTreeGroupByDirectoryAtom, setAgentFileScopeModeAtom, hydrateFileGutterCollapsedAtom } from './store/atoms/projectState';
 import {
@@ -309,11 +323,6 @@ import {
   toggleExpandedTabRequestAtom,
   trackerQuickCreateRequestAtom,
 } from './store/atoms/appCommands';
-import { isCollabUri } from '@nimbalyst/collab-protocol';
-import {
-  collabConnectionStatusAtom,
-  hasCollabUnsyncedChanges,
-} from './store/atoms/collabEditor';
 import {
   initTrackerPanelLayout,
   toggleTrackerSidebarCollapsedAtom,
@@ -373,6 +382,7 @@ if (!pluginsRegistered) {
   registerCodeExcerptHost(); // Repo reads and open-at-line for code excerpts
   registerActionButtonHost(); // Start-session and new-item buttons in pages
   registerPageKnowledgePlugin(); // Marks list source, citation jumps, mark author
+  registerRunSheetHost(); // Live session state in run sheets; answers are written to the file
   pluginsRegistered = true;
 }
 
@@ -444,15 +454,13 @@ export default function App() {
     const cleanupActionPrompts = initActionPromptListeners();
     const cleanupAiCommands = initAiCommandListeners();
     const cleanupAppCommands = initAppCommandListeners();
-    const cleanupClaude = initClaudeUsageListeners();
+    const cleanupProviderUsage = initProviderUsageListeners();
     const cleanupPromptSuggestion = initPromptSuggestionListeners();
     const cleanupApiRetry = initApiRetryListeners();
     const cleanupClaudeCliTerminal = initClaudeCliTerminalListeners();
     const cleanupWindowFocus = initWindowFocusListeners();
     const cleanupRailProjects = initRailProjectListeners();
     const cleanupProjectMoves = initProjectMoveListeners();
-    const cleanupCodex = initCodexUsageListeners();
-    const cleanupGemini = initGeminiUsageListeners();
     const cleanupModelCatalog = initModelCatalogListeners();
     const cleanupFileOpen = initFileOpenListeners();
     const cleanupFileChange = initFileChangeListeners();
@@ -467,6 +475,7 @@ export default function App() {
     const cleanupSound = initSoundListeners();
     const cleanupStytchAuth = initStytchAuthListeners();
     const cleanupSync = initSyncListeners();
+    const cleanupRemoteHosts = initRemoteHostListeners();
     const cleanupDbMigration = initDbMigrationListeners();
     const cleanupOpenAICodexAuth = initOpenAICodexAuthListeners();
     const cleanupTheme = initThemeListener();
@@ -506,15 +515,13 @@ export default function App() {
       cleanupActionPrompts?.();
       cleanupAiCommands?.();
       cleanupAppCommands?.();
-      cleanupClaude?.();
+      cleanupProviderUsage?.();
       cleanupPromptSuggestion?.();
       cleanupApiRetry?.();
       cleanupClaudeCliTerminal?.();
       cleanupWindowFocus?.();
       cleanupRailProjects?.();
       cleanupProjectMoves?.();
-      cleanupCodex?.();
-      cleanupGemini?.();
       cleanupModelCatalog?.();
       cleanupFileOpen();
       cleanupFileChange?.();
@@ -529,6 +536,7 @@ export default function App() {
       cleanupSound?.();
       cleanupStytchAuth?.();
       cleanupSync?.();
+      cleanupRemoteHosts();
       cleanupDbMigration?.();
       cleanupOpenAICodexAuth?.();
       cleanupTheme?.();
@@ -811,6 +819,9 @@ export default function App() {
     available: false,
     visible: false,
     mode: 'edited-files',
+    modes: [],
+    extensionPanels: [],
+    filesOnRight: false,
   });
   const [collabPanelState, setCollabPanelState] = useState({
     sidebarCollapsed: false,
@@ -829,7 +840,7 @@ export default function App() {
   useEffect(() => {
     setCollabPanelState({ sidebarCollapsed: false, chatCollapsed: false });
     setPrPanelState({ chatCollapsed: false });
-    setAgentPanelState({ available: false, visible: false, mode: 'edited-files' });
+    setAgentPanelState({ available: false, visible: false, mode: 'edited-files', modes: [], extensionPanels: [], filesOnRight: false });
     setGitActionByRepo({});
   }, [workspacePath]);
 
@@ -956,6 +967,14 @@ export default function App() {
         getActiveMode: () => activeMode,
         // Session list refresh (for E2E tests that create sessions via IPC)
         refreshSessions: () => store.set(refreshSessionListAtom),
+        // Shows a session on a remote host in Agent mode, as clicking its row in the session list does.
+        openHostSessionView: (sessionKey: string) => {
+          if (!isHostSessionKey(sessionKey)) throw new Error('Not a remote host session key.');
+          const project = store.get(activeWorkspacePathAtom);
+          if (!project) throw new Error('No project is open in this window.');
+          store.set(selectedHostSessionAtom(project), sessionKey);
+        },
+        closeHostSessionView: () => { const project = store.get(activeWorkspacePathAtom); if (project) store.set(selectedHostSessionAtom(project), null); },
         // Inject sessions directly into registry (for E2E tests)
         injectSessions: (sessions: any[]) => {
           const registry = new Map(store.get(sessionRegistryAtom));
@@ -1314,7 +1333,12 @@ export default function App() {
           // No 'Hidden' entry: the split button's toggle half hides the panel,
           // and the selection stays marked while hidden so re-showing restores
           // the last-used mode.
-          options: agentRightPanelOptions(agentPanelState.mode, (mode) => agentModeRef.current?.showRightPanel(mode)),
+          options: agentRightPanelOptions(
+            agentPanelState.modes,
+            agentPanelState.mode,
+            (mode) => agentModeRef.current?.showRightPanel(mode),
+            { filesOnRight: agentPanelState.filesOnRight, extensionPanels: agentPanelState.extensionPanels },
+          ),
         } : undefined,
       };
     }
@@ -1603,23 +1627,9 @@ export default function App() {
     if (!window.electronAPI?.setDocumentEdited) return;
 
     const syncWindowEditedState = () => {
-      const snapshot = tabsRef.current?.getSnapshot?.();
-      const tabs = snapshot
-        ? snapshot.tabOrder
-          .map((tabId: string) => snapshot.tabs.get(tabId))
-          .filter(Boolean)
-        : [];
-
-      const hasUnsavedOrUnsyncedTabs = tabs.some((tab: any) => {
-        if (!tab?.filePath) return false;
-        const isDirty = store.get(editorDirtyAtom(makeEditorKey(tab.filePath)));
-        if (isDirty) return true;
-        if (!isCollabUri(tab.filePath)) return false;
-        const status = store.get(collabConnectionStatusAtom(tab.filePath));
-        return hasCollabUnsyncedChanges(status);
-      });
-
-      window.electronAPI?.setDocumentEdited(hasUnsavedOrUnsyncedTabs);
+      // Every mounted editor set, not only Files mode: an Agent or Pages
+      // editor with unsaved edits keeps the window marked edited.
+      window.electronAPI?.setDocumentEdited(hasUnsavedWindowChanges());
     };
 
     syncWindowEditedState();
@@ -2263,6 +2273,8 @@ export default function App() {
         : null;
       if (currentMode === 'agent' && selection?.id) {
         setActiveMode('agent');
+        // The person asked to see the tracker item: a host session shown in place of the workstream gives way.
+        store.set(leaveHostSessionViewAtom, workspacePath!);
         const workstreamId = selection.id;
         const event = new CustomEvent('nimbalyst:workstream-open-tracker', {
           detail: { workstreamId, trackerItemId: itemId }, cancelable: true,
@@ -2509,6 +2521,33 @@ export default function App() {
     }
   }, [setActiveMode]);
 
+  useEffect(() => {
+    const open = async (event: Event) => {
+      const { call, resultText } = (event as CustomEvent<{ call: McpAppCall; resultText: string | null }>).detail;
+      if (!workspacePath) return;
+      const before = store.get(selectedWorkstreamAtom(workspacePath));
+      if (activeModeStateRef.current !== 'agent' || !before || store.get(selectedActiveSessionIdAtom(before.id)) !== call.sessionId) {
+        await handleSessionQuickOpenSelect(call.sessionId);
+      }
+      const selection = store.get(selectedWorkstreamAtom(workspacePath));
+      if (store.get(activeWorkspacePathAtom) !== workspacePath || !selection ||
+          store.get(selectedActiveSessionIdAtom(selection.id)) !== call.sessionId) return;
+      // The app opens in the local workstream's tabs, so a host session shown in its place gives way.
+      store.set(leaveHostSessionViewAtom, workspacePath);
+      const serverName = moveMcpAppToTab(call, resultText);
+      if (serverName === null) return;
+      const workstreamId = selection.id;
+      const resource = mcpAppResource(call);
+      const openTab = new CustomEvent<McpAppTabOpenDetail>(MCP_APP_TAB_OPEN, {
+        detail: { workstreamId, resourceId: resource.resourceId, serverName }, cancelable: true,
+      });
+      if (window.dispatchEvent(openTab)) store.set(openWorkstreamResourceAtom, { workstreamId, resource });
+      store.set(revealWorkstreamEditorAtom, workstreamId);
+    };
+    window.addEventListener(MCP_APP_TAB_NAVIGATE, open);
+    return () => window.removeEventListener(MCP_APP_TAB_NAVIGATE, open);
+  }, [handleSessionQuickOpenSelect, workspacePath]);
+
   // Handle PromptQuickOpen session selection - opens session and scrolls to the selected prompt
   const handlePromptQuickOpenSelect = useCallback(async (sessionId: string, messageTimestamp?: number) => {
     setActiveMode('agent');
@@ -2739,58 +2778,35 @@ export default function App() {
   // React to "confirm close (unsaved)" command. The IPC subscription lives
   // in store/listeners/appCommandListeners.ts.
   const confirmCloseUnsavedVersion = useAtomValue(confirmCloseUnsavedRequestAtom);
-  const confirmCloseUnsavedInitialRef = useRef(confirmCloseUnsavedVersion);
-  useEffect(() => {
-    if (confirmCloseUnsavedVersion === confirmCloseUnsavedInitialRef.current) return;
+  useCloseRequestOnce(confirmCloseUnsavedVersion, async () => {
     if (!window.electronAPI) return;
-
-    const handleConfirmClose = async () => {
-      console.log('[WINDOW CLOSE] Has unsaved changes');
-      const activeFilePath = currentFilePathRef.current;
-      const activeCollabStatus = activeFilePath && isCollabUri(activeFilePath)
-        ? store.get(collabConnectionStatusAtom(activeFilePath))
-        : null;
-      const activeCollabUnsynced = !!activeCollabStatus && hasCollabUnsyncedChanges(activeCollabStatus);
-
-      if (activeCollabUnsynced) {
-        const confirmed = await confirmDialog.confirm({
-          title: 'Unsynced Collaborative Changes',
-          message: activeCollabStatus === 'replaying'
-            ? 'This collaborative document is still replaying local changes to the server. Closing now may delay recovery until you reopen it.'
-            : 'This collaborative document has local changes that have not been confirmed by the server yet. Closing now will keep them queued locally, but they will not sync until you reopen the document and reconnect.',
-          confirmLabel: 'Close Anyway',
-          cancelLabel: 'Keep Editing',
-          destructive: true
+    console.log('[WINDOW CLOSE] Has unsaved changes');
+    const action = await runUnsavedCloseFlow({
+      getTabs: listWindowEditorTabs,
+      askUnsaved: async () => {
+        const choice = await confirmDialog.choose({
+          title: 'Unsaved Changes',
+          message: 'Do you want to save the changes you made? Your changes will be lost if you don\'t save them.',
+          confirmLabel: 'Save',
+          alternateLabel: 'Don\'t Save',
+          cancelLabel: 'Cancel',
+          destructive: false
         });
-
-        if (confirmed) {
-          window.electronAPI?.send?.('close-window-discard');
-        }
-        return;
-      }
-
-      const confirmed = await confirmDialog.confirm({
-        title: 'Unsaved Changes',
-        message: 'Do you want to save the changes you made? Your changes will be lost if you don\'t save them.',
-        confirmLabel: 'Save',
-        cancelLabel: 'Don\'t Save',
-        destructive: false
-      });
-
-      if (confirmed) {
-        // Save
-        if (handleSaveRef.current) {
-          await handleSaveRef.current();
-        }
-        window.electronAPI?.send?.('close-window-save');
-      } else {
-        // Discard
-        window.electronAPI?.send?.('close-window-discard');
-      }
-    };
-
-    void handleConfirmClose();
-  }, [confirmCloseUnsavedVersion, confirmDialog]);
+        return choice === 'confirm' ? 'save' : choice === 'alternate' ? 'discard' : 'cancel';
+      },
+      askUnsynced: (status) => confirmDialog.confirm({
+        title: 'Unsynced Collaborative Changes',
+        message: status === 'replaying'
+          ? 'A collaborative document is still replaying local changes to the server. Closing now may delay recovery until you reopen it.'
+          : 'A collaborative document has local changes that have not been confirmed by the server yet. Closing now will keep them queued locally, but they will not sync until you reopen the document and reconnect.',
+        confirmLabel: 'Close Anyway',
+        cancelLabel: 'Keep Editing',
+        destructive: true
+      }),
+      saveDirtyTabs: saveDirtyWindowTabs,
+    });
+    if (action) window.electronAPI?.send?.(action);
+  });
 
   // React to close-active-tab from the menu. IPC subscription lives in
   // store/listeners/appCommandListeners.ts.
@@ -3377,9 +3393,11 @@ export default function App() {
         message={confirmDialog.options.message}
         confirmLabel={confirmDialog.options.confirmLabel}
         cancelLabel={confirmDialog.options.cancelLabel}
+        alternateLabel={confirmDialog.options.alternateLabel}
         destructive={confirmDialog.options.destructive}
         onConfirm={confirmDialog.handleConfirm}
         onCancel={confirmDialog.handleCancel}
+        onAlternate={confirmDialog.handleAlternate}
       />
       {/* DiscordInvitation is now managed by DialogProvider */}
       {/* ClaudeCommandsToast removed - commands now via extension-based plugins */}
@@ -3388,6 +3406,7 @@ export default function App() {
       <ExtensionHostComponents />
       <ExtensionPermissionPrompt />
       <UpdateToast />
+      {/* Development builds only: a remote host session opened through __testHelpers. */}
       <ProjectTrustToast
         workspacePath={workspacePath}
         onOpenSettings={() => {

@@ -292,6 +292,8 @@ async function seedWorkspaceFilesMode(userDataDir: string, workspace: string): P
 export async function launchElectronApp(options?: {
   /** Independently built main entry for isolated feature tests. */
   mainPath?: string;
+  /** Additional Chromium switches for this test process. */
+  chromiumArgs?: readonly string[];
   workspace?: string;
   env?: Record<string, string>;
   /** Permission mode. Defaults to 'allow-all' to skip trust toast. Use 'none' to show the toast. */
@@ -329,7 +331,7 @@ export async function launchElectronApp(options?: {
     await seedWorkspaceFilesMode(options.env?.NIMBALYST_USER_DATA_DIR ?? TEST_USER_DATA_DIR, options.workspace);
   }
   const devServerUrl = await findDevServerUrl();
-  const args = buildElectronArgs(electronMain, options?.workspace);
+  const args = [...(options?.chromiumArgs ?? []), ...buildElectronArgs(electronMain, options?.workspace)];
   const testEnv = buildTestEnv(devServerUrl, {
     env: options?.env,
     permissionMode: options?.permissionMode,
@@ -437,9 +439,9 @@ export async function setupPageWithLogging(page: Page): Promise<void> {
   });
 }
 
-export async function waitForAppReady(page: Page): Promise<void> {
+export async function waitForAppReady(page: Page, timeout = TEST_TIMEOUTS.SIDEBAR_LOAD): Promise<void> {
   await page.waitForLoadState('domcontentloaded');
-  await page.waitForSelector('.workspace-sidebar', { timeout: TEST_TIMEOUTS.SIDEBAR_LOAD });
+  await page.waitForSelector('.workspace-sidebar', { timeout });
 }
 
 /**

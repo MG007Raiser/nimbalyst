@@ -67,6 +67,8 @@ import { registerWindowChromeHandlers } from './ipc/WindowChromeHandlers';
 import { registerEditorStateHandlers } from './ipc/EditorStateHandlers';
 import { registerHistoryHandlers } from './ipc/HistoryHandlers';
 import { registerSessionHandlers } from './ipc/SessionHandlers';
+import { registerRemoteHostHandlers } from './services/remoteHosts/registerRemoteHostHandlers';
+import { shutdownRemoteHosts, startRemoteHostsAtLaunch } from './services/remoteHosts/lifecycle';
 import { registerSessionStateHandlers, shutdownSessionStateHandlers, hasActiveStreamingSessions } from './ipc/SessionStateHandlers';
 import { registerAttachmentHandlers } from './ipc/AttachmentHandlers';
 import { registerThemeHandlers } from './ipc/ThemeHandlers';
@@ -125,6 +127,7 @@ import {
 } from './ipc/FeedbackRequestHandlers';
 import { registerOrgSettingsHandlers } from './ipc/OrgSettingsHandlers';
 import { registerWakeupHandlers } from './ipc/WakeupHandlers';
+import { registerRunSheetHandlers } from './ipc/RunSheetHandlers';
 import { registerBlitzHandlers } from './ipc/BlitzHandlers';
 import { registerProjectMigrationHandlers } from './ipc/ProjectMigrationHandlers';
 import { registerSuperLoopHandlers } from './ipc/SuperLoopHandlers';
@@ -152,7 +155,6 @@ import {
     getClaudeCodeSettings,
     getAttachmentStagingConfig,
     getOpenCodeModelCatalogCache,
-    getAiSettingsStore,
     getProviderApiKeyFromSettings,
     isSettingsAgentToolsDisabled,
     isTrackersAgentToolsEnabled,
@@ -160,7 +162,7 @@ import {
     store
 } from './utils/store';
 import { getAIProviderOverridesWithWorktreeFallback } from './utils/aiSettingsMerge';
-import { registerMCPConfigHandlers } from './ipc/MCPConfigHandlers';
+import { refreshMcpAppConfigs, registerMCPConfigHandlers } from './ipc/MCPConfigHandlers';
 import { registerMcpSessionStatusHandlers } from './ipc/McpSessionStatusHandlers';
 import { getOpenCodeConfigService, registerOpenCodeConfigHandlers } from './ipc/OpenCodeConfigHandlers';
 import { createOpenCodeModelCatalogCacheKey } from './services/OpenCodeModelCatalogService';
@@ -187,7 +189,8 @@ import {
 } from './services/attachments/attachmentStagingRoot';
 import { cliManager } from './services/CLIManager';
 import { initEnhancedPath, getEnhancedPath, getShellEnvironment } from './services/shellEnvironment';
-import { registerWorkspaceWindow, registerExtensionTools, shutdownHttpServer, startMcpHttpServer, updateDocumentState, getActiveExtensionShortNames } from './mcp/httpServer';
+import { registerWorkspaceWindow, registerExtensionTools, shutdownHttpServer, startMcpHttpServer, updateDocumentState } from './mcp/httpServer';
+import { getActiveExtensionMcpServers } from './mcp/mcpWorkspaceResolver';
 import { writeMcpEndpointDescriptor, removeMcpEndpointDescriptor, type EndpointWorkspace } from './mcp/mcpEndpointDescriptor';
 import {
   WorkspaceBackendLifecycle,
@@ -236,12 +239,10 @@ import { initVoiceModeSettingsHandler } from './services/voice/VoiceModeSettings
 import { initDictationService } from './services/dictation/DictationService';
 import { registerWalkthroughHandlers } from './ipc/WalkthroughHandlers';
 import { registerDataModelHandlers } from './ipc/DataModelHandlers';
-import { registerClaudeUsageHandlers } from './ipc/ClaudeUsageHandlers';
+import { registerProviderUsageHandlers } from './ipc/ProviderUsageHandlers';
 import { claudeUsageService } from './services/ClaudeUsageService';
-import { registerCodexUsageHandlers } from './ipc/CodexUsageHandlers';
 import { codexUsageService } from './services/CodexUsageService';
-import { registerGeminiUsageHandlers } from './ipc/GeminiUsageHandlers';
-import { registerGeminiAuthHandlers } from './ipc/GeminiAuthHandlers';
+import { registerGeminiAgyHandlers } from './ipc/GeminiAgyHandlers';
 import { geminiUsageService } from './services/GeminiUsageService';
 import { codexAuthService } from './services/CodexAuthService';
 import { registerExtensionHandlers, getClaudePluginPaths, initializeExtensionFileTypes } from './ipc/ExtensionHandlers';
@@ -259,7 +260,6 @@ import {
   CopilotCLIProvider,
   GrokBuildProvider,
   CursorAgentProvider,
-  GeminiAntigravityProvider,
   GeminiCodingAgentProvider,
   configureOpenCodeModelCatalog,
 } from '@nimbalyst/runtime/ai/server';
@@ -271,7 +271,6 @@ import { configureGitRunner, shutdownGitRunner } from './services/git/gitRunnerS
 import {configureClaudeShellTracking, registerClaudeShellSession, releaseClaudeShellSession} from './services/ai/claudeShellTrackingHost';
 import {setShellWindowLifecycle, setWatcherLossReporter} from './services/ai/HooklessAgentFileWatcher';
 import { createGrokAskUserQuestionHandler } from './services/ai/grokAskUserQuestionHandler';
-import { executeGeminiTool } from './services/ai/geminiToolExecutor';
 import { sessionFileTracker } from './services/SessionFileTracker';
 import {
   headlessAgentMcpConfigService,
@@ -358,6 +357,10 @@ import { TrayManager } from './tray/TrayManager';
 import { pathToFileURL } from 'url';
 import { registerLinuxAppImageProtocolHandler } from './services/LinuxProtocolRegistration';
 import { installWindowOpenGuard } from './window/windowOpenGuard';
+import { installMcpAppNavigationGuard, registerMcpAppDisplay } from './protocols/mcpAppShell';
+import { installDashboardNavigationGuard, registerDashboardViews } from './protocols/dashboardShell';
+import { dashboardViewDeps } from './dashboards/dashboardReportReader';
+import { mcpAppRecords } from '@nimbalyst/runtime/ai/server/providers/claudeCode/mcpAppCapture';
 import { openConsoleDeepLink } from './services/consoleLinks/consoleLinkHandlers';
 import { resolveClaudeConfigDir } from '@nimbalyst/runtime/ai/server/providers/claudeCode/claudeConfigDir';
 import { parseConversationDeepLink } from '../shared/conversationDeepLinks';
@@ -424,6 +427,8 @@ registerCollabAssetSchemeAsPrivileged();
 // file links that slip past the renderer's link routing used to open blank
 // white child windows.
 installWindowOpenGuard();
+installMcpAppNavigationGuard();
+installDashboardNavigationGuard();
 
 // NOTE: User data directory configuration is handled in bootstrap.ts
 // which runs BEFORE this file is imported, ensuring electron-store
@@ -1650,6 +1655,8 @@ app.whenReady().then(ownerOnly('app initialisation', async () => {
     // BrowserSessionService's WebContentsView. Workspaces are added to the
     // allowlist alongside nim-asset below.
     registerNimPreviewProtocolHandler();
+    registerMcpAppDisplay(workspacePath => findWindowByWorkspace(workspacePath)?.webContents);
+    registerDashboardViews(workspacePath => findWindowByWorkspace(workspacePath)?.webContents, dashboardViewDeps);
 
     // Browser session IPC handlers + state-changed event broadcast. The
     // service itself owns the WebContentsView pool.
@@ -1786,6 +1793,9 @@ app.whenReady().then(ownerOnly('app initialisation', async () => {
     await registerThemeHandlers();
     setupStartPageHandlers();
     installWorkspaceBackgroundInit();
+    registerRemoteHostHandlers();
+    // Only a host with unsent requests connects at launch; with no host list file this returns at once.
+    void startRemoteHostsAtLaunch().catch((error) => logger.main.error('[RemoteHosts] launch start failed', error));
     safeOn('app-action:dispatch', (event, url: unknown) => {
         if (typeof url !== 'string') {
             logger.main.warn('[AppAction] Ignoring non-string renderer action link');
@@ -1839,12 +1849,10 @@ app.whenReady().then(ownerOnly('app initialisation', async () => {
     registerAnalyticsHandlers();
     registerFeatureUsageHandlers();
     registerNotificationHandlers();
-    registerClaudeUsageHandlers();
+    registerProviderUsageHandlers();
     claudeUsageService.initialize();
-    registerCodexUsageHandlers();
     codexUsageService.initialize();
-    registerGeminiUsageHandlers();
-    registerGeminiAuthHandlers();
+    registerGeminiAgyHandlers();
     geminiUsageService.initialize();
     registerPermissionHandlers();
     registerGitStatusHandlers();
@@ -1860,6 +1868,7 @@ app.whenReady().then(ownerOnly('app initialisation', async () => {
     registerLinkPreviewHandlers();
     registerCodeExcerptHandlers();
     registerWakeupHandlers();
+    registerRunSheetHandlers();
     registerBlitzHandlers();
     registerProjectMigrationHandlers();
     registerSuperLoopHandlers();
@@ -1943,6 +1952,7 @@ app.whenReady().then(ownerOnly('app initialisation', async () => {
 
     // Register change callback to notify all windows when MCP config changes
     mcpConfigService.onChange((scope, workspacePath) => {
+        void refreshMcpAppConfigs(scope === 'workspace' ? workspacePath : undefined);
         logger.mcp.info('[MCP] Config changed:', { scope, workspacePath });
 
         // Notify all windows
@@ -1978,6 +1988,7 @@ app.whenReady().then(ownerOnly('app initialisation', async () => {
         }
         const mergedConfig = await mcpConfigService.getMergedConfig(workspacePath);
         const allServers = mergedConfig.mcpServers || {};
+        if (workspacePath) mcpAppRecords.reconcileConfig(workspacePath, allServers);
 
         // Filter to servers enabled for Claude Agent and process for runtime
         // (On Windows, converts npm/npx/etc commands to .cmd equivalents)
@@ -2276,36 +2287,11 @@ app.whenReady().then(ownerOnly('app initialisation', async () => {
     GrokBuildProvider.setEnhancedPathLoader(() => getEnhancedPath());
     CursorAgentProvider.setEnhancedPathLoader(() => getEnhancedPath());
 
-    // Gemini executes its tools in this process. The provider ships in the
-    // runtime package, which cannot import from main, so the executor is
-    // injected rather than imported.
-    GeminiAntigravityProvider.setToolExecutor(executeGeminiTool);
     GeminiCodingAgentProvider.configureCli(
       workspace => loadEnabledMcpServersFor(MCP_PROVIDER_IDS.GEMINI, 'Gemini', workspace),
       () => getShellEnvironment(),
       () => getEnhancedPath(),
     );
-    // The Antigravity language server enforces a supported-build floor against
-    // --override_ide_version and rejects anything below it. Reading the value
-    // from settings means a user hit by a vendor-side bump can raise it without
-    // waiting for a Nimbalyst release; the baked-in default is what works today.
-    GeminiAntigravityProvider.setServerConfigLoader(() => {
-      const settings = (getAiSettingsStore().get('providerSettings', {}) as Record<string, {
-        overrideIdeVersion?: unknown;
-        spawnPortCandidates?: unknown;
-      }>)['antigravity-gemini-agent'] ?? {};
-      return {
-        overrideIdeVersion: typeof settings.overrideIdeVersion === 'string'
-          ? settings.overrideIdeVersion
-          : undefined,
-        spawnPortCandidates: Array.isArray(settings.spawnPortCandidates)
-          ? settings.spawnPortCandidates.filter(
-            (port): port is number => typeof port === 'number' && Number.isFinite(port) && port > 0,
-          )
-          : undefined,
-      };
-    });
-
     // The headless agent probe (Grok, Cursor, Gemini) is started by the agent
     // readiness service once a window has been shown; see agentReadinessRuntime.ts.
 
@@ -2852,8 +2838,7 @@ app.whenReady().then(ownerOnly('app initialisation', async () => {
         // `nimbalyst-trackers`); default on.
         configureMcpServers({
             mcpServerPort: result.port,
-            extensionMcpServerNamesLoader: (workspacePath?: string) =>
-                getActiveExtensionShortNames(workspacePath),
+            extensionMcpServerNamesLoader: getActiveExtensionMcpServers,
             trackersAgentToolsDisabledLoader: (workspacePath?: string) =>
                 workspacePath ? !isTrackersAgentToolsEnabled(workspacePath) : false,
         });
@@ -3683,6 +3668,18 @@ app.on('before-quit', ownerOnly('quit cleanup', async (event) => {
                 fs.appendFileSync(debugLog, `[QUIT] Error shutting down session state manager: ${error}\n`);
             } catch (e) {}
         }
+    }
+
+    try {
+        // Remote agent hosts: close every client (which aborts connect attempts
+        // and stops ssh), then flush and close their stores. Nothing to do when
+        // no host was used. Synchronous once the service is loaded and not
+        // time-bounded: the flush writes dirty cached transcript tails with fsync.
+        const tr = Date.now();
+        await shutdownRemoteHosts();
+        console.log(`[QUIT] Remote hosts shut down (${Date.now() - tr}ms)`);
+    } catch (error) {
+        console.error('[QUIT] Error shutting down remote hosts:', error);
     }
 
     try {

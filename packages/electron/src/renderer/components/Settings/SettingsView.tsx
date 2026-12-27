@@ -48,6 +48,7 @@ import { DictationPanel } from './DictationPanel';
 import { MCPServersPanel } from '../GlobalSettings/panels/MCPServersPanel';
 import { ToolsMcpPanel } from './panels/ToolsMcpPanel';
 import { CloudflareSandboxesPanel } from './panels/CloudflareSandboxesPanel';
+import { RemoteHostsPanel } from './panels/RemoteHostsPanel';
 import { ClaudeCodePluginsPanel } from '../GlobalSettings/panels/ClaudeCodePluginsPanel';
 import { ProjectPermissionsPanel } from './panels/ProjectPermissionsPanel';
 import { ProviderOverrideWrapper } from './panels/ProviderOverrideWrapper';
@@ -388,6 +389,7 @@ export function SettingsView({
   // Ref to track if we need to save (for debounce)
   const saveTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const pendingSaveRef = useRef(false);
+  const pendingModelRefreshRef = useRef(false);
   const performSaveRef = useRef<(() => Promise<void>) | undefined>(undefined);
   // NOTE: Notification settings (Phase 2), Advanced settings (Phase 3), Sync settings (Phase 4),
   // AI debug settings (Phase 5), AI provider settings (Phase 5b), and Voice mode settings (Phase 7)
@@ -470,10 +472,8 @@ export function SettingsView({
     loadSettings();
   }, []);
 
-  // #1895, D14: opening the Gemini page is one of the two actions that may
-  // start the Antigravity language server, so its models can be listed. While
-  // the page is open, a catalog change announced by main re-reads the list
-  // (without asking for a start again).
+  // #1895: opening the Gemini page lists its models; while the page is open, a
+  // catalog change announced by main re-reads the list.
   const modelCatalogChange = useAtomValue(modelCatalogChangeAtom);
   const geminiPageOpen = scope === 'application' && selectedCategory === 'antigravity-gemini-agent';
   useEffect(() => {
@@ -482,7 +482,7 @@ export function SettingsView({
       background: true,
       setLoading,
       setAvailableModels,
-      getAllModels: () => window.electronAPI.aiGetAllModels({ startGeminiServer: true }),
+      getAllModels: () => window.electronAPI.aiGetAllModels(),
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [geminiPageOpen]);
@@ -639,6 +639,8 @@ export function SettingsView({
   const performSave = useCallback(async () => {
     if (!pendingSaveRef.current) return;
     pendingSaveRef.current = false;
+    const shouldRefreshModels = pendingModelRefreshRef.current;
+    pendingModelRefreshRef.current = false;
 
     try {
       setSaveStatus('saving');
@@ -647,22 +649,24 @@ export function SettingsView({
       // Notification settings (Phase 2), Advanced settings (Phase 3), Sync settings (Phase 4),
       // AI debug settings (Phase 5), and Voice mode settings are all saved via atom setters
 
-      // Clear the model cache to force refresh with new API keys
-      await window.electronAPI.aiClearModelCache?.();
+      if (shouldRefreshModels) {
+        // Clear the model cache to force refresh with new API keys
+        await window.electronAPI.aiClearModelCache?.();
+      }
 
       setSaveStatus('saved');
 
       // Reset status after a delay
       setTimeout(() => setSaveStatus('idle'), 2000);
 
-      // Refresh models for all enabled providers in the background
-      Promise.all(
-        Object.entries(providers)
-          .filter(([_, config]) => config.enabled)
-          .map(([provider, _]) => fetchModels(provider, { background: true }))
-      ).catch(error => {
-        console.error('Failed to refresh models in background:', error);
-      });
+      // Refresh the catalog once in the background when a setting that can
+      // affect discovery changed (API key, provider toggle, endpoint config).
+      // Model visibility and default-effort toggles only filter or annotate the
+      // existing catalog, and calling fetchModels per enabled provider fanned
+      // out redundant ai:getAllModels calls that each cleared the cache.
+      if (shouldRefreshModels && Object.values(providers).some(config => config.enabled)) {
+        void fetchModels('all', { background: true });
+      }
     } catch (error) {
       console.error('Failed to save settings:', error);
       setSaveStatus('error');
@@ -675,8 +679,11 @@ export function SettingsView({
 
   // Debounced save - call this when settings change
   // Uses a ref to avoid stale closure issues with the timeout
-  const debouncedSave = useCallback(() => {
+  const debouncedSave = useCallback((options?: { refreshModels?: boolean }) => {
     pendingSaveRef.current = true;
+    if (options?.refreshModels !== false) {
+      pendingModelRefreshRef.current = true;
+    }
 
     // Clear any existing timeout
     if (saveTimeoutRef.current) {
@@ -764,7 +771,7 @@ export function SettingsView({
             [selectedCategory]: { ...prev[selectedCategory], models: updated }
           };
         });
-        debouncedSave();
+        debouncedSave({ refreshModels: false });
       },
       onSelectAllModels: (selectAll: boolean) => {
         // OpenAI Codex, OpenCode, and Copilot don't support user model selection - models are discovered dynamically
@@ -784,7 +791,7 @@ export function SettingsView({
             [selectedCategory]: { ...prev[selectedCategory], models: [] }
           }));
         }
-        debouncedSave();
+        debouncedSave({ refreshModels: false });
       },
       onTestConnection: async () => {
         setProviders(prev => ({
@@ -852,7 +859,7 @@ export function SettingsView({
             [providerId]: { ...prev[providerId], hiddenModels: updated },
           };
         });
-        debouncedSave();
+        debouncedSave({ refreshModels: false });
       },
       onSetAllVisible: (visible: boolean) => {
         setProviders(prev => {
@@ -864,7 +871,7 @@ export function SettingsView({
             [providerId]: { ...prev[providerId], hiddenModels: hidden },
           };
         });
-        debouncedSave();
+        debouncedSave({ refreshModels: false });
       },
       // Bulk toggle over an explicit subset, so a panel showing a filtered or
       // dynamically discovered list can act on exactly what the user sees
@@ -881,7 +888,7 @@ export function SettingsView({
             [providerId]: { ...prev[providerId], hiddenModels: Array.from(hidden) },
           };
         });
-        debouncedSave();
+        debouncedSave({ refreshModels: false });
       },
     });
 
@@ -901,7 +908,7 @@ export function SettingsView({
               [providerId]: { ...prev[providerId], modelEffortDefaults: next },
             };
           });
-          debouncedSave();
+          debouncedSave({ refreshModels: false });
         },
       };
     };
@@ -1049,6 +1056,9 @@ export function SettingsView({
       case 'cloudflare-sandboxes':
         // Self-contained; talks to the `cloudflare-sandbox:*` handlers directly.
         return <CloudflareSandboxesPanel workspacePath={workspacePath ?? undefined} />;
+      case 'remote-hosts':
+        // Self-contained; reads the host atoms and calls the `remote-hosts:*` handlers.
+        return <RemoteHostsPanel />;
       case 'beta-features':
         return <BetaFeaturesPanel />;
       case 'notifications':

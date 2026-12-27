@@ -20,18 +20,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Removed
 <!-- Removed features go here -->
 
-## [0.86.401] - 2026-12-17
+## [0.87.201] - 2026-12-26
 
 ### Added
 <!-- New features go here -->
 - Dictation on Windows and Linux without an OpenAI key: install the open-source Handy app and its offline transcriber becomes a speech engine in Settings > Dictation (Auto picks it before OpenAI). Pick one of the models downloaded inside Handy, or point the setting at an unusual install location. Your words are recorded while you dictate and the text appears after you stop dictation, once Handy has transcribed it; audio never leaves the machine
 - While dictating, a status row above the agent input shows "Listening..." and then "Transcribing..." with an elapsed counter, and the microphone button shows the same states, so you can tell recording from transcribing
-- Dictate answers to the assistant's questions: the microphone button also sits beside the "Other" answer box of question cards (AskUserQuestion, PromptForUserInput and interactive prompts)
+- Dictate answers to the assistant's questions: the microphone button also sits beside the "Other" answer box of question cards (AskUserQuestion, PromptForUserInput and interactive prompts). Question cards in sessions on a remote host (alpha) do not have it
 
 ### Changed
 <!-- Changes to existing functionality go here -->
-- This fork build is now based on Nimbalyst 0.86.4 and carries everything released between 0.84.6 and 0.86.4
-- Gemini sessions use the Gemini support built into Nimbalyst 0.86 in place of this fork's earlier version. GPT-6.3 Astra and the Gemini answer cards also come from Nimbalyst itself now
+- This fork build is now based on Nimbalyst 0.87.2 and carries everything released in 0.87.0, 0.87.1 and 0.87.2, including Claude Opus 5.6 and Sonnet 5.6
 - This fork build updates itself from the MG007Raiser/nimbalyst releases instead of the upstream project's
 
 ### Fixed
@@ -41,6 +40,124 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 <!-- Removed features go here -->
+
+## [0.87.2] - 2026-12-22
+
+
+### Added
+<!-- New features go here -->
+- Remote hosts (alpha): Settings > Remote hosts shows Claude Code and Codex sessions from a machine you add over SSH, in the normal session view.
+- Agent host (alpha): `nimbalyst-node host` is built from a checkout (no installer yet) and has not been tested over SSH to a separate machine.
+
+### Changed
+<!-- Changes to existing functionality go here -->
+- Claude Opus 5.6 and Sonnet 5.6 are available in Claude Agent, Claude Code CLI, and Claude API sessions; Opus 5.6 is the Claude API default.
+- Sessions and defaults set to Opus or Sonnet run 5.6 from their next turn. Opus 5.5 and Sonnet 5.5 remain selectable.
+- Claude Agent and Claude Code CLI model lists now come from the Claude SDK bundled with Nimbalyst.
+
+### Fixed
+<!-- Bug fixes go here -->
+- Remote sandbox (alpha): Stop sent before a turn has started now keeps that turn from running.
+
+### Removed
+<!-- Removed features go here -->
+
+## [0.87.1] - 2026-12-20
+
+
+### Added
+<!-- New features go here -->
+- Dashboards (alpha): on desktop, you can open `*.dashboard.html` files in an isolated preview. **Connect dashboard** lets you review prepared sources together and choose which fields to share once or on a schedule. **Refresh all** rereads all scheduled reports immediately. A source can name a Run Manager target that Refresh runs in the background before rereading its report. Editing a dashboard keeps its approved access, and the toolbar says it changed since approval
+- Extensions can show their own widget for their tool calls in the agent transcript, an extension tool can wait for you to answer in that widget, and a widget can send a message to its session
+- Extensions can add their own mode to the Agent mode right panel. It works with the session beside it and can send that session messages labelled as from the extension
+- Claude Code sessions show an MCP tool's app inside its tool card, with the tool's text result collapsed beneath it and the network sources it may reach listed in the card header. The app can call its own server's tools and send messages to the session, also after the agent has replied, can open in its own tab, can open http and https links in your browser, and follows the light or dark theme
+- Choose Fast or Standard for each Codex session on supported models, or leave it on Config to follow your Codex settings
+- Send into the running turn now works for text-only messages in Codex app-server sessions, with a warning and a copy of your text if delivery is uncertain
+- The Gemini usage popover shows weekly usage history for each quota group's weekly limit, recorded while Nimbalyst is running, as the Claude and Codex popovers do
+
+### Changed
+<!-- Changes to existing functionality go here -->
+- New Agent sessions start with the right pane open or closed as you last chose
+- Run Manager no longer requires developer mode
+- The Claude, Codex and Gemini usage popovers share one layout. Gemini's gutter ring and popover now show the time-elapsed pace marker and limit ratio, and each gutter tooltip lists every limit with its reset time
+
+### Fixed
+<!-- Bug fixes go here -->
+- An Agent card you collapse while its session is running stays collapsed as new messages arrive
+- Tool cards stay expanded when an earlier tool call is added to the same transcript group or Agent card
+- A transcript you have open keeps its rows in place when activity in other sessions fills the transcript cache
+- Claude Code replies from background and foreground subagents stay in their own transcript cards instead of interrupting the lead reply
+- Moving or renaming a project keeps its scheduled session wakeups and its queued tracker changes
+- If a move or rename fails, Nimbalyst restores records for each project or worktree folder that returns to its original location and warns you if recovery is incomplete
+- Installing a Claude Code plugin no longer erases the other installed plugins when their list file cannot be read
+- Dictating into the chat input no longer replaces words you typed earlier when you type in front of the dictated text
+- On Windows, turning an MCP server off for Claude Code takes effect in the Claude Code CLI and no longer hides the project's other servers
+- Voice mode no longer stays on, blocking dictation, when the connection drops after you switch to another session during a call
+- Links from a page to a teammate's tracker item stay in that item's Links and backlinks instead of disappearing
+- On iOS and Android, an OpenCode tool with a large output still shows its tool card, with the output shortened
+- A session's Files Edited list no longer goes empty when loading its file links fails
+- Files with accented or non-Latin names show their git status in the file tree
+- On the SQLite database, the AI edit diff compares against the real starting version of a file instead of a guessed one
+- After the GitHub Copilot CLI restarts between turns, Nimbalyst repeats its startup handshake with the new process
+- File pickers (@-mentions, Quick Open, the canvas card picker) show the results for the query you typed last, even when an earlier search answers later
+- Text an LM Studio or Claude (API key) agent writes into a document keeps its backslashes and special characters, instead of gaining stray line breaks or raw escape codes
+- Project file sync no longer deletes synced docs when the workspace folder or a linked folder is replaced at its path, when a file is evicted to an iCloud placeholder, or when a newer version from another device could not be written here
+- An agent's file search returns an empty result when nothing matches, instead of reporting an error
+- Committing a large selection of files on Windows no longer fails when the list of paths exceeds the command-line limit
+- The transcript no longer jumps back to a pending permission request when you scroll it back into view
+- File links in a meta-agent session's transcript open the file instead of doing nothing
+- Relative file links in a transcript, such as `docs/plan.md`, open the file
+- Answering a tool permission no longer brings back the session's waiting-for-input badge, and with two permissions open the badge stays on until both are answered
+- Looping status indicators animate in steps at about 10 frames per second and pause when the window is unfocused or minimized
+- Installing or removing a theme keeps the built-in themes available
+- Double-clicking a local image in the editor opens it in its default app
+- Project file sync retries when it temporarily can't get a sign-in token
+- Tracker type changes pending when the connection drops are sent again on reconnect
+- Stop cancels the active request in Claude chats using an API key
+- Tracker field edits, kanban card moves and archive actions that fail to save show an error with the reason, instead of appearing to do nothing
+- Changing model visibility or default effort in Settings skips a redundant model list refresh
+- Improved contrast for run sheet step and finding labels, progress markers, and decision text and controls, including the disabled Answer button.
+
+### Removed
+<!-- Removed features go here -->
+
+## [0.87.0] - 2026-12-17
+
+
+### Added
+<!-- New features go here -->
+- Agent Mode now shows Changes, Review and Chat directly in the right pane, plus Files when tabs are on the right. With Planning enabled, Progress opens a shared checklist where you can see estimates for active steps, answer questions, correct a requirement or change priorities. The first sheet opens once in a visible pane still on the default Changes view. Agent edits to run sheets appear without approval in Progress and Files. Use the progress strip to jump to a step or open question. The orchestration skill respects projects that track tasks exclusively in Beads or another system.
+- In the iOS and Android apps, a session that belongs to an orchestrated effort with a synced run sheet has an Overview entry in its menu. It opens the run sheet with its steps, findings, ship state and questions; a question can be answered there, which syncs back like any other edit to the file, and nothing else in the sheet can be changed from the phone
+- Settings > Gemini and Gemini chats offer to install the Antigravity CLI, opening a terminal with Google's install command ready to run, and to sign in with `agy login`
+- Themes can set the desktop terminal’s font family, size, normal and bold weights, line height and letter spacing. Open terminals update when you switch themes.
+
+### Changed
+<!-- Changes to existing functionality go here -->
+- Electron updated from 45.4.1 to 45.7.0 for Chromium security fixes
+- Gemini runs only on the Antigravity CLI, including coordinator sessions and read- or write-scoped child sessions; the Gemini usage meter shows the CLI's weekly and 5-hour quota per model group
+
+### Fixed
+<!-- Bug fixes go here -->
+- During bursts of session activity, the desktop keeps its scheduled send time for iPhone Live Activity updates about sessions waiting on you
+- Keep All preserves your edits to Markdown, including new sections and changes to green text, even after you revert an earlier change
+- Sessions waiting on you show in orange in the macOS menu bar strip and the iPhone Live Activity
+- Codex sessions no longer show the same question twice in a row
+- A decision block written without an `id` shows the same id each time the document opens, and that id is the one saved when the block is answered; a numeric `id` is kept instead of being replaced
+- A 2x2 block left open in Edit no longer writes its older text over a change made to the block in the meantime; it keeps the draft and says the block changed
+- When an agent edits a Local wiki page that has unsaved typing, the page keeps the typing, saves a copy of it to document history and shows the file-changed notice, instead of replacing the typing with the agent's version
+- A Gemini session saved or spawned with an Antigravity desktop model id runs on the Antigravity CLI, instead of on the desktop server, which dropped every earlier turn from the conversation
+- A session chip copied from a transcript pastes as a session mention instead of its title and phase
+- Installed builds no longer open the Chrome DevTools debugging port, unless `NIMBALYST_CDP_PORT` is set.
+- Resetting or replacing a tracker type in a second project window asks for confirmation again, instead of deleting it unasked
+- A team tracker item that failed to save during sync is fetched again on the next connect, instead of staying missing on that device
+- A deleted team tracker item no longer comes back when an edit and the delete arrive close together
+- A team tracker edit the server refuses after an app restart is replaced with the team's version, instead of staying on that device
+- Shared documents show as synced again after the app reconnects on wake, and an edit waiting for the server is sent again
+- Closing a window with unsaved changes asks to save them again, and the macOS close button keeps its unsaved-changes dot
+
+### Removed
+<!-- Removed features go here -->
+- Gemini sessions on the Antigravity desktop language server, and the Google sign-in and account switcher in Settings > Gemini that served them
 
 ## [0.86.4] - 2026-12-14
 

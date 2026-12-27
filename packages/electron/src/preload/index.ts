@@ -1,4 +1,5 @@
 import type { OrganizationDirectoryResult } from '../shared/organizationDirectory';
+import type { PendingCleared, ReviewRequest, ReviewResponse } from '../shared/ipc/bulkReview';
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import { createIpcSubscriber } from './ipcSubscriptions.ts';
 import type { GhCliStatus } from '../main/services/GhCliDetector.ts';
@@ -55,6 +56,26 @@ type StytchAuthFlowOptions = {
 ipcRenderer.setMaxListeners(100);
 
 const subscribeToIpcChannel = createIpcSubscriber(ipcRenderer);
+
+// Bind the editor's ordinary history write to its outstanding Keep All request.
+// Even if main timed out, a late write must carry the expired id and be refused.
+const activeReviews = new Map<string, string>();
+function onBulkReview(callback: (request: ReviewRequest) => Promise<ReviewResponse>) {
+  return subscribeToIpcChannel('history:bulk-review', async (request: ReviewRequest) => {
+    const key = request.kind === 'keep' ? JSON.stringify([request.target.filePath, request.target.tagId]) : null;
+    let response: ReviewResponse = false;
+    try {
+      if (Date.now() >= request.expiresAt || (key && activeReviews.has(key))) return;
+      if (key) activeReviews.set(key, request.requestId);
+      response = await callback(request);
+    } catch {
+      // A failed inspection must never be interpreted as an empty window.
+    } finally {
+      if (key && activeReviews.get(key) === request.requestId) activeReviews.delete(key);
+      ipcRenderer.send('history:bulk-review-response', request.requestId, response);
+    }
+  });
+}
 
 interface ArchiveTask {
   worktreeId: string;
@@ -481,7 +502,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
     getTag: (filePath: string, tagId: string) =>
       ipcRenderer.invoke('history:get-tag', filePath, tagId),
     updateTagStatus: (filePath: string, tagId: string, status: string, workspacePath?: string) =>
-      ipcRenderer.invoke('history:update-tag-status', filePath, tagId, status, workspacePath),
+      ipcRenderer.invoke('history:update-tag-status', filePath, tagId, status, workspacePath,
+        activeReviews.get(JSON.stringify([filePath, tagId]))),
     updateTagContent: (filePath: string, tagId: string, content: string) =>
       ipcRenderer.invoke('history:update-tag-content', filePath, tagId, content),
     getPendingCount: (workspacePath: string) =>
@@ -499,8 +521,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
       ipcRenderer.on('history:pending-count-changed', handler);
       return () => ipcRenderer.removeListener('history:pending-count-changed', handler);
     },
-    onPendingCleared: (callback: (data: { workspacePath: string; sessionId?: string; clearedFiles: string[] }) => void) => {
-      const handler = (_event: any, data: { workspacePath: string; sessionId?: string; clearedFiles: string[] }) => callback(data);
+    onBulkReview,
+    onPendingCleared: (callback: (data: PendingCleared) => void) => {
+      const handler = (_event: any, data: PendingCleared) => callback(data);
       ipcRenderer.on('history:pending-cleared', handler);
       return () => ipcRenderer.removeListener('history:pending-cleared', handler);
     },
@@ -615,8 +638,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   aiSaveSettings: (settings: any) => ipcRenderer.invoke('ai:saveSettings', settings),
   aiTestConnection: (provider: string, workspacePath?: string) =>
     ipcRenderer.invoke('ai:testConnection', provider, workspacePath),
-  aiGetModels: (options?: { startGeminiServer?: boolean }) => ipcRenderer.invoke('ai:getModels', options),
-  aiGetAllModels: (options?: { startGeminiServer?: boolean }) => ipcRenderer.invoke('ai:getAllModels', options),
+  aiGetModels: () => ipcRenderer.invoke('ai:getModels'),
+  aiGetAllModels: () => ipcRenderer.invoke('ai:getAllModels'),
   aiClearModelCache: () => ipcRenderer.invoke('ai:clearModelCache'),
   aiRefreshSessionProvider: (sessionId: string) => ipcRenderer.invoke('ai:refreshSessionProvider', sessionId),
   openCodeModelCatalogGet: (
@@ -901,6 +924,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
       Promise.resolve({ success: true }) as Promise<{ success: boolean; error?: string }>,
 
     // Canonical transcript queries
+    setTranscriptHeld: (workspacePath: string, sessionId: string, held: boolean) =>
+      ipcRenderer.send('transcript:set-held', workspacePath, sessionId, held),
     listUserPrompts: (workspacePath: string, limit?: number) =>
       ipcRenderer.invoke('transcript:list-user-prompts', workspacePath, limit) as Promise<{ success: boolean; prompts: any[] }>,
     getTailMessages: (sessionId: string, count?: number) =>
