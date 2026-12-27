@@ -20,6 +20,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Removed
 <!-- Removed features go here -->
 
+## [0.87.201] - 2026-12-26
+
+### Added
+<!-- New features go here -->
+- Dictation on Windows and Linux without an OpenAI key: install the open-source Handy app and its offline transcriber becomes a speech engine in Settings > Dictation (Auto picks it before OpenAI). Pick one of the models downloaded inside Handy, or point the setting at an unusual install location. Your words are recorded while you dictate and the text appears after you stop dictation, once Handy has transcribed it; audio never leaves the machine
+- While dictating, a status row above the agent input shows "Listening..." and then "Transcribing..." with an elapsed counter, and the microphone button shows the same states, so you can tell recording from transcribing
+- Dictate answers to the assistant's questions: the microphone button also sits beside the "Other" answer box of question cards (AskUserQuestion, PromptForUserInput and interactive prompts). Question cards in sessions on a remote host (alpha) do not have it
+
+### Changed
+<!-- Changes to existing functionality go here -->
+- This fork build is now based on Nimbalyst 0.87.2 and carries everything released in 0.87.0, 0.87.1 and 0.87.2, including Claude Opus 5.6 and Sonnet 5.6
+- This fork build updates itself from the MG007Raiser/nimbalyst releases instead of the upstream project's
+
+### Fixed
+<!-- Bug fixes go here -->
+- Windows: packaging links hoisted extra resources with a junction, so the build no longer needs symlink privileges
+- When an update fails, the "download the latest version manually" link opens this fork's releases page, so a manual reinstall no longer replaces the fork build with the upstream app
+
+### Removed
+<!-- Removed features go here -->
+
 ## [0.87.2] - 2026-12-22
 
 
