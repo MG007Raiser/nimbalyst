@@ -343,7 +343,14 @@ describe('rows stored as raw ACP events by fork builds 0.84.501 to 0.84.503', ()
     expect(shown).toContain('The engine is built.');
     expect(shown).not.toContain('session/update');
     expect(shown).not.toContain(ACP_SESSION);
-    expect(messages.some((m) => m.type === 'tool_call')).toBe(true);
+    // The call and its update are one card, finished, holding the tool's output.
+    const cards = messages.filter((m) => m.type === 'tool_call');
+    expect(cards).toHaveLength(1);
+    expect(cards[0].toolCall).toMatchObject({
+      status: 'completed',
+      providerToolCallId: 'call_1',
+      result: 'index contents',
+    });
   });
 
   it('keeps the model\'s reasoning out of the visible answer', async () => {
@@ -354,12 +361,35 @@ describe('rows stored as raw ACP events by fork builds 0.84.501 to 0.84.503', ()
     expect(JSON.stringify(messages)).toContain('Checking the index before editing.');
   });
 
-  it('still reads an answer that starts like an ACP event when the row says it is assistant text', async () => {
-    const text = '{"type":"session/update"} is the envelope each event arrives in.';
+  it('shows an answer that is itself a complete ACP event when the row says it is assistant text', async () => {
+    // Valid JSON on purpose: only the role keeps this from being read as an event.
+    const text = JSON.stringify({
+      type: 'session/update',
+      sessionId: ACP_SESSION,
+      update: { content: { text: 'quoted, not said', type: 'text' }, sessionUpdate: 'agent_message_chunk' },
+    });
     const out = await new GeminiAntigravityRawParser().parseMessage(
       raw({ content: text, metadata: { role: 'assistant' } }),
       CONTEXT,
     );
     expect(out).toEqual([{ type: 'assistant_message', text, createdAt: AT }]);
+  });
+
+  describe('an event kind this parser does not know', () => {
+    const unknown = JSON.stringify({
+      type: 'session/update',
+      sessionId: ACP_SESSION,
+      update: { sessionUpdate: 'future_kind' },
+    });
+
+    it('is skipped when the Gemini provider stored it', async () => {
+      const out = await new GeminiAntigravityRawParser().parseMessage(raw({ content: unknown }), CONTEXT);
+      expect(out).toEqual([]);
+    });
+
+    it.each(['mcp', 'nimbalyst'])('is still shown as written when the host (%s) stored it', async (source) => {
+      const out = await new GeminiAntigravityRawParser().parseMessage(raw({ source, content: unknown }), CONTEXT);
+      expect(out).toEqual([{ type: 'assistant_message', text: unknown, createdAt: AT }]);
+    });
   });
 });

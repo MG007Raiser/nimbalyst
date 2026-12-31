@@ -105,13 +105,15 @@ export class GeminiAntigravityRawParser implements IRawMessageParser {
   /**
    * A raw ACP event row from fork builds 0.84.501 to 0.84.503, or null for any
    * other row. A row with a role is never one: an answer that happens to start
-   * like an event stays assistant text.
+   * like an event stays assistant text. Neither is a row the host wrote; those
+   * builds stamped the provider as the source of every event.
    */
   private parseLegacyAcpRow(
     msg: RawMessage,
     context: ParseContext,
   ): Promise<CanonicalEventDescriptor[]> | null {
-    if (msg.metadata?.role || !msg.content.startsWith(LEGACY_ACP_ROW_PREFIX)) return null;
+    if (msg.metadata?.role || msg.source === 'mcp' || msg.source === 'nimbalyst') return null;
+    if (!msg.content.startsWith(LEGACY_ACP_ROW_PREFIX)) return null;
     let event: {
       type?: unknown;
       update?: { sessionUpdate?: unknown; content?: { type?: unknown; text?: unknown } };
