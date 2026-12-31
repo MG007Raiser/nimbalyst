@@ -14,6 +14,7 @@ import { describe, expect, it } from 'vitest';
 
 import { GeminiAntigravityRawParser } from '../parsers/GeminiAntigravityRawParser';
 import { selectRawParser } from '../processDescriptor';
+import { projectRawMessagesToViewMessages } from '../projectRawMessages';
 import type { RawMessage } from '../TranscriptTransformer';
 import type { ParseContext } from '../parsers/IRawMessageParser';
 
@@ -296,5 +297,69 @@ describe('GeminiAntigravityRawParser', () => {
       CONTEXT,
     );
     expect(out).toEqual([]);
+  });
+});
+
+/**
+ * Fork builds 0.84.501 to 0.84.503 ran Gemini over `agy acp` and stored every
+ * ACP event as its own row, with no `metadata.role`. Read as assistant text,
+ * a whole session came out as one message of raw JSON (1.68 MB in the session
+ * that froze its window on open). These rows are shaped like the real ones.
+ */
+describe('rows stored as raw ACP events by fork builds 0.84.501 to 0.84.503', () => {
+  const ACP_SESSION = '2d0c2f8a-5594-4c7a-8998-736fddf7f4fb';
+  let nextId = 100;
+  const acpRow = (update: Record<string, unknown>): RawMessage =>
+    raw({
+      id: nextId++,
+      content: JSON.stringify({ type: 'session/update', sessionId: ACP_SESSION, update }),
+      metadata: { eventType: 'session/update', geminiAcpProvider: true },
+    });
+  const chunk = (text: string) =>
+    acpRow({ content: { text, type: 'text' }, messageId: 'step-1', sessionUpdate: 'agent_message_chunk' });
+
+  const session = (): RawMessage[] => [
+    raw({ id: nextId++, direction: 'input', content: 'build the engine', metadata: { mode: 'agent' } }),
+    acpRow({ content: { text: 'Checking the index before editing.', type: 'text' }, messageId: 'step-1', sessionUpdate: 'agent_thought_chunk' }),
+    acpRow({
+      kind: 'read',
+      locations: [{ path: 'H:\\work\\index.md' }],
+      rawInput: { Path: 'H:\\work\\index.md' },
+      status: 'in_progress',
+      title: 'File H:/work/index.md',
+      toolCallId: 'call_1',
+      sessionUpdate: 'tool_call',
+    }),
+    acpRow({ status: 'completed', toolCallId: 'call_1', rawOutput: 'index contents', sessionUpdate: 'tool_call_update' }),
+    acpRow({ size: 1048576, used: 19057, sessionUpdate: 'usage_update' }),
+    chunk('The engine is '),
+    chunk('built.'),
+  ];
+
+  it('shows the answer as prose and the tool call as a tool card, never the stored JSON', async () => {
+    const messages = await projectRawMessagesToViewMessages(session(), 'antigravity-gemini-agent');
+
+    const shown = messages.map((m) => m.text ?? '').join('\n');
+    expect(shown).toContain('The engine is built.');
+    expect(shown).not.toContain('session/update');
+    expect(shown).not.toContain(ACP_SESSION);
+    expect(messages.some((m) => m.type === 'tool_call')).toBe(true);
+  });
+
+  it('keeps the model\'s reasoning out of the visible answer', async () => {
+    const messages = await projectRawMessagesToViewMessages(session(), 'antigravity-gemini-agent');
+
+    const shown = messages.map((m) => m.text ?? '').join('\n');
+    expect(shown).not.toContain('Checking the index before editing.');
+    expect(JSON.stringify(messages)).toContain('Checking the index before editing.');
+  });
+
+  it('still reads an answer that starts like an ACP event when the row says it is assistant text', async () => {
+    const text = '{"type":"session/update"} is the envelope each event arrives in.';
+    const out = await new GeminiAntigravityRawParser().parseMessage(
+      raw({ content: text, metadata: { role: 'assistant' } }),
+      CONTEXT,
+    );
+    expect(out).toEqual([{ type: 'assistant_message', text, createdAt: AT }]);
   });
 });

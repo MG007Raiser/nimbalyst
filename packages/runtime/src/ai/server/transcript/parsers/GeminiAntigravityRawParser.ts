@@ -26,9 +26,16 @@
  * now. The one addition is `metadata.toolUseId`; rows predating it fall back to
  * a synthetic id derived from the row, which is stable across reloads because
  * the row id is.
+ *
+ * Fork builds 0.84.501 to 0.84.503 ran Gemini over `agy acp` and stored each
+ * raw ACP event as its own row instead (`{"type":"session/update",...}`, no
+ * `metadata.role`). Those rows go to `CodexACPRawParser`, which reads that
+ * shape. Read as assistant text, a session's rows merged into one message of
+ * raw JSON over a megabyte long, and drawing it froze the window.
  */
 
 import { geminiMcpResult, geminiMcpCall } from "../geminiMcpTool";
+import { CodexACPRawParser } from './CodexACPRawParser';
 import { parseExtensionToolRow } from './extensionToolRows';
 import { parseGitCommitProposalResponse, parseQuestionResponse, parseNimbalystToolResult, parseNimbalystToolUse } from './interactivePromptRows';
 import type { RawMessage } from '../TranscriptTransformer';
@@ -42,7 +49,19 @@ import type {
 /** Tool argument keys that name a file, in the Gemini toolset's spelling. */
 const FILE_PATH_KEYS = ['path', 'file_path'] as const;
 
+/** How every raw ACP event row starts; the provider wrote `type` first. */
+const LEGACY_ACP_ROW_PREFIX = '{"type":"session/';
+
+const LEGACY_ACP_ROW_TYPES = new Set([
+  'session/update',
+  'session/request_permission',
+  'session/request_permission_preview',
+]);
+
 export class GeminiAntigravityRawParser implements IRawMessageParser {
+  // Remembers tool names by call id across a session's rows, so one per parser.
+  private readonly legacyAcpParser = new CodexACPRawParser();
+
   async parseMessage(
     msg: RawMessage,
     context: ParseContext,
@@ -68,6 +87,8 @@ export class GeminiAntigravityRawParser implements IRawMessageParser {
       }
     }
     if (msg.direction === 'input') return this.parseInput(msg);
+    const legacyAcp = this.parseLegacyAcpRow(msg, context);
+    if (legacyAcp) return legacyAcp;
     if (!msg.metadata?.role && msg.content.includes('nimbalyst_tool_')) {
       let record: Record<string, unknown> | null = null;
       try {
@@ -79,6 +100,39 @@ export class GeminiAntigravityRawParser implements IRawMessageParser {
       if (record?.type === 'nimbalyst_tool_result') return parseNimbalystToolResult(record);
     }
     return this.parseOutput(msg, context);
+  }
+
+  /**
+   * A raw ACP event row from fork builds 0.84.501 to 0.84.503, or null for any
+   * other row. A row with a role is never one: an answer that happens to start
+   * like an event stays assistant text.
+   */
+  private parseLegacyAcpRow(
+    msg: RawMessage,
+    context: ParseContext,
+  ): Promise<CanonicalEventDescriptor[]> | null {
+    if (msg.metadata?.role || !msg.content.startsWith(LEGACY_ACP_ROW_PREFIX)) return null;
+    let event: {
+      type?: unknown;
+      update?: { sessionUpdate?: unknown; content?: { type?: unknown; text?: unknown } };
+    };
+    try {
+      event = JSON.parse(msg.content);
+    } catch {
+      return null;
+    }
+    if (typeof event?.type !== 'string' || !LEGACY_ACP_ROW_TYPES.has(event.type)) return null;
+
+    // The ACP parser shows reasoning as answer text. Gemini streams a thought
+    // before most tool calls, so keep it collapsed, as those builds drew it.
+    if (event.type === 'session/update' && event.update?.sessionUpdate === 'agent_thought_chunk') {
+      const block = event.update.content;
+      const thinking = block?.type === 'text' && typeof block.text === 'string' ? block.text : '';
+      return Promise.resolve(
+        thinking ? [{ type: 'assistant_message', text: '', thinking, createdAt: msg.createdAt }] : [],
+      );
+    }
+    return this.legacyAcpParser.parseMessage(msg, context);
   }
 
   private parseInput(msg: RawMessage): CanonicalEventDescriptor[] {

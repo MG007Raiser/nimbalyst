@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 <!-- Bug fixes go here -->
+- Gemini sessions recorded on fork builds 0.84.501 to 0.84.503 show their messages and tool cards again. They were drawn as one block of raw data, and a long one froze the window, which also kept a project from opening when one of them was the session it last had selected
 
 ### Removed
 <!-- Removed features go here -->
