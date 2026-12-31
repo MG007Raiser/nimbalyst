@@ -20,6 +20,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Removed
 <!-- Removed features go here -->
 
+## [0.87.203] - 2026-12-31
+
+### Fixed
+- The chat stays at the bottom as earlier messages change height. After using the down arrow, you can scroll back through a streaming reply without being pulled to the bottom again.
+
 ## [0.87.202] - 2026-12-30
 
 ### Added

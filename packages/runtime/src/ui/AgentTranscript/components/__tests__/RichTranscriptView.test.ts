@@ -470,20 +470,20 @@ describe('extractEditsFromToolMessage', () => {
 });
 
 describe('transcript auto-scroll thresholds', () => {
-  it('treats distances under the shared threshold as being at the bottom', () => {
-    expect(isTranscriptAtBottom(49)).toBe(true);
-    expect(isTranscriptAtBottom(50)).toBe(false);
+  it('allows a rounding error at the bottom', () => {
+    expect(isTranscriptAtBottom(0.75)).toBe(true);
+    expect(isTranscriptAtBottom(2)).toBe(false);
   });
 
   it('enters follow mode at the end and leaves it only when the reader scrolls up', () => {
-    expect(nextTranscriptFollowState(false, 0, true, false)).toBe(true);
-    expect(nextTranscriptFollowState(false, 30, false, false)).toBe(true);
-    expect(nextTranscriptFollowState(false, 80, false, false)).toBe(false);
+    expect(nextTranscriptFollowState(false, 0, 10, false)).toBe(true);
+    expect(nextTranscriptFollowState(false, 0, 0, false)).toBe(false);
+    expect(nextTranscriptFollowState(false, 30, 4, false)).toBe(false);
     // Dragging up a line (scrollbar, selection, touch) is the reader leaving,
-    // even inside the band, so the next streamed token must not pin them back.
-    expect(nextTranscriptFollowState(true, 20, true, true)).toBe(false);
+    // so the next streamed token must not pin them back.
+    expect(nextTranscriptFollowState(true, 20, -20, true)).toBe(false);
     // The list moving itself while rows measure is not: the end must not be lost.
-    expect(nextTranscriptFollowState(true, 600, true, false)).toBe(true);
+    expect(nextTranscriptFollowState(true, 600, -20, false)).toBe(true);
   });
 
   it('auto-scrolls only while following, and never during a transcript selection', () => {

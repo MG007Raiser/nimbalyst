@@ -61,12 +61,13 @@ export function revealedQuestionsFor(sessionId: string): Set<string> {
   return revealed;
 }
 
-export function usePendingQuestionNavigation({ messages, sessionId, ready, vlistRef, scrollContainerRef }: {
+export function usePendingQuestionNavigation({ messages, sessionId, ready, vlistRef, scrollContainerRef, onNavigate }: {
   messages: TranscriptViewMessage[];
   sessionId: string;
   ready: boolean;
   vlistRef: RefObject<VListHandle | null>;
   scrollContainerRef: RefObject<HTMLDivElement | null>;
+  onNavigate: () => void;
 }) {
   const pendingQuestions = useMemo(() => findPendingQuestions(messages), [messages]);
   const frameRef = useRef<number | null>(null);
@@ -81,6 +82,7 @@ export function usePendingQuestionNavigation({ messages, sessionId, ready, vlist
   const jumpToQuestion = useCallback((question: PendingQuestion) => {
     cancelJump();
     if (!vlistRef.current) return;
+    onNavigate();
     vlistRef.current.scrollToIndex(question.rowIndex, { align: 'start' });
     // VList must mount the row first. A row can contain many tools, so its top
     // alone is not enough: align the actual card within this scroll container.
@@ -107,7 +109,7 @@ export function usePendingQuestionNavigation({ messages, sessionId, ready, vlist
       }
     };
     frameRef.current = requestAnimationFrame(revealCard);
-  }, [cancelJump, scrollContainerRef, sessionId, vlistRef]);
+  }, [cancelJump, scrollContainerRef, sessionId, vlistRef, onNavigate]);
 
   useEffect(() => {
     if (!ready) {

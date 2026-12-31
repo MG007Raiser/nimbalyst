@@ -460,12 +460,12 @@ const defaultSettings: TranscriptSettings = {
 };
 
 
-const TRANSCRIPT_BOTTOM_THRESHOLD_PX = 50;
 const DESKTOP_TRANSCRIPT_BUFFER_PX = 10000;
 const MOBILE_TRANSCRIPT_BUFFER_PX = 800;
 
 export function isTranscriptAtBottom(distanceFromBottom: number): boolean {
-  return distanceFromBottom < TRANSCRIPT_BOTTOM_THRESHOLD_PX;
+  // scrollTop can be fractional while scrollHeight and clientHeight are rounded.
+  return distanceFromBottom <= 1;
 }
 
 /** Quiet time after a touch lifts before its momentum scroll counts as over. */
@@ -475,8 +475,9 @@ const TOUCH_SCROLL_SETTLE_MS = 150;
 const SCROLL_UP_KEYS = new Set(['ArrowUp', 'PageUp', 'Home']);
 
 /**
- * Follow mode after a scroll event. Reaching the end, or heading down into the
- * bottom band, turns it on. Only the reader turns it off: dragging upward with
+ * Resume only on downward travel to the end. A resize can nudge the offset
+ * either way, and a queued scroll event can repeat the previous bottom offset
+ * after the reader has wheeled up. Only the reader turns it off: dragging upward with
  * the pointer held here (scrollbar, selection, touch), or the wheel and keys,
  * which leave before their scroll lands. Scrolls the list makes on its own while
  * rows measure must not end it, or the end is lost as rows settle.
@@ -484,12 +485,11 @@ const SCROLL_UP_KEYS = new Set(['ArrowUp', 'PageUp', 'Home']);
 export function nextTranscriptFollowState(
   isFollowing: boolean,
   distanceFromBottom: number,
-  movedUp: boolean,
+  delta: number,
   pointerHeld: boolean
 ): boolean {
-  if (distanceFromBottom <= 1) return true;
-  if (movedUp && pointerHeld) return false;
-  return isFollowing || (!movedUp && isTranscriptAtBottom(distanceFromBottom));
+  if (isFollowing) return !(delta < 0 && pointerHeld && !isTranscriptAtBottom(distanceFromBottom));
+  return delta > 0 && isTranscriptAtBottom(distanceFromBottom);
 }
 
 export function shouldAutoScrollTranscript(
@@ -592,6 +592,8 @@ export const RichTranscriptView = React.forwardRef<
   );
   const lastScrollOffsetRef = useRef(0);
   const pointerHeldRef = useRef(false);
+  const navigationPendingRef = useRef(false);
+  const markNavigation = useCallback(() => { navigationPendingRef.current = true; }, []);
 
   // Desktop gets a wider buffer to reduce row churn near selection;
   // iOS WKWebView uses a smaller buffer for memory pressure.
@@ -602,6 +604,7 @@ export const RichTranscriptView = React.forwardRef<
     usePendingPermissionNavigation({ messages, sessionId, sessionStatus, isProcessing, currentTeammates, vlistRef });
   const { pendingQuestions, jumpToNewestQuestion, hasQuestionToReveal } = usePendingQuestionNavigation({
     messages, sessionId, vlistRef, scrollContainerRef, ready: isScrollReady && isContainerVisible,
+    onNavigate: markNavigation,
   });
   // Following holds while a question waits above, except past the newest one
   // when that question was already shown as the view pinned to the end (pane
@@ -628,6 +631,7 @@ export const RichTranscriptView = React.forwardRef<
   } | null>(null);
 
   useEffect(() => {
+    navigationPendingRef.current = false;
     isAtBottomRef.current = persistScrollState ? getSessionIsAtBottom(sessionId) : true;
   }, [persistScrollState, sessionId]);
 
@@ -671,6 +675,9 @@ export const RichTranscriptView = React.forwardRef<
   // once its rows are measured and then lets go, so resuming follow replaces
   // the jump with a single smooth aim at the end, where the reader already is.
   const releaseNavigationScroll = useCallback(() => {
+    // With no jump to cancel, a smooth aim can land after the next wheel event.
+    if (!navigationPendingRef.current) return;
+    navigationPendingRef.current = false;
     const scroller = scrollContainerRef.current?.querySelector<HTMLElement>('.rich-transcript-vlist');
     vlistRef.current?.scrollToIndex(Number.MAX_SAFE_INTEGER, {
       align: 'end', offset: scroller?.scrollHeight ?? 0, smooth: true,
@@ -925,6 +932,7 @@ export const RichTranscriptView = React.forwardRef<
     scrollToMessage: (index: number, toolCallId?: string) => {
       if (!vlistRef.current) return;
       setAtBottomState(false);
+      markNavigation();
       vlistRef.current.scrollToIndex(index, { align: toolCallId ? 'start' : 'center' });
       // Highlight after scroll settles
       setTimeout(() => {
@@ -935,7 +943,7 @@ export const RichTranscriptView = React.forwardRef<
           ? Array.from(container?.querySelectorAll<HTMLElement>('[data-transcript-tool-id]') ?? [])
             .find(element => element.dataset.transcriptToolId === toolCallId)
           : undefined;
-        if (card && container && vlistRef.current) {
+        if (card && container && vlistRef.current && navigationPendingRef.current) {
           vlistRef.current.scrollBy(card.getBoundingClientRect().top - container.getBoundingClientRect().top - 8);
         }
         const messageDiv = card ?? messageRefs.current.get(index);
@@ -949,9 +957,10 @@ export const RichTranscriptView = React.forwardRef<
     },
     scrollToTop: () => {
       setAtBottomState(false);
+      markNavigation();
       vlistRef.current?.scrollToIndex(0, { align: 'start' });
     }
-  }), [setAtBottomState]);
+  }), [markNavigation, setAtBottomState]);
 
   // Reset scroll-ready state when session changes or container hides
   useEffect(() => {
@@ -1023,8 +1032,25 @@ export const RichTranscriptView = React.forwardRef<
     if (!scroller) return;
     const observer = new ResizeObserver(followEnd);
     observer.observe(scroller);
-    if (scroller.firstElementChild) observer.observe(scroller.firstElementChild);
-    return () => observer.disconnect();
+    const content = scroller.firstElementChild;
+    if (content) observer.observe(content);
+    // Virtua 0.51.3 writes the first child's inline height during row measurement.
+    // A resize notification for the shallower content can arrive a frame late.
+    let sizeChanges: MutationObserver | undefined;
+    if (content instanceof HTMLElement) {
+      let height = content.style.height;
+      sizeChanges = new MutationObserver(() => {
+        // Virtua also toggles pointer-events during manual scrolling.
+        if (content.style.height === height) return;
+        height = content.style.height;
+        followEnd();
+      });
+      sizeChanges.observe(content, { attributeFilter: ['style'] });
+    }
+    return () => {
+      sizeChanges?.disconnect();
+      observer.disconnect();
+    };
   }, [sessionId, isContainerVisible, hasTranscriptRows, followEnd]);
 
   // Listen for routed search events from AgentWorkstreamPanel
@@ -1063,6 +1089,7 @@ export const RichTranscriptView = React.forwardRef<
   }, [sessionId, showSearchBar]);
 
   const scrollToBottom = useCallback(() => {
+    hitFalseTopRef.current = false;
     setAtBottomState(true);
     scrollToEnd();
     releaseNavigationScroll();
@@ -1225,6 +1252,7 @@ export const RichTranscriptView = React.forwardRef<
           onClose={() => setShowSearchBar(false)}
           onScrollToMessage={(index) => {
             setAtBottomState(false);
+            markNavigation();
             vlistRef.current?.scrollToIndex(index, { align: 'center' });
           }}
         />
@@ -1307,6 +1335,7 @@ export const RichTranscriptView = React.forwardRef<
                       hitFalseTopRef.current = false;
                       // Programmatic scrollToIndex applies jumps immediately and
                       // re-measures until stable, so it lands on the real first row.
+                      markNavigation();
                       vlistRef.current?.scrollToIndex(0, { align: 'start' });
                     }}
                     onScroll={(offset) => {
@@ -1321,12 +1350,12 @@ export const RichTranscriptView = React.forwardRef<
                         const scrollSize = vlistRef.current.scrollSize;
                         const viewportSize = vlistRef.current.viewportSize;
                         const distanceFromBottom = scrollSize - offset - viewportSize;
-                        const movedUp = offset < lastScrollOffsetRef.current;
+                        const delta = offset - lastScrollOffsetRef.current;
                         lastScrollOffsetRef.current = offset;
                         // Momentum after a lifted touch is still the reader's scroll.
                         if (touchSettleTimerRef.current) settleTouchScroll();
                         const wasFollowing = isAtBottomRef.current;
-                        const following = nextTranscriptFollowState(wasFollowing, distanceFromBottom, movedUp, pointerHeldRef.current);
+                        const following = nextTranscriptFollowState(wasFollowing, distanceFromBottom, delta, pointerHeldRef.current);
                         // Update the per-session atom - this persists across component remounts
                         setAtBottomState(following);
                         if (following && !wasFollowing) releaseNavigationScroll();
@@ -1398,6 +1427,7 @@ export const RichTranscriptView = React.forwardRef<
                 onClick={() => {
                   const targetIdx = pendingPermissionIndices[0];
                   setAtBottomState(false);
+                  markNavigation();
                   vlistRef.current?.scrollToIndex(targetIdx, { align: 'center' });
                 }}
                 className="pointer-events-auto flex items-center gap-2 px-4 py-2 bg-[var(--nim-primary)] text-white rounded-full shadow-lg text-sm font-medium cursor-pointer border-none transition-all hover:brightness-110"

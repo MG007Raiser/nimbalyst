@@ -233,3 +233,27 @@ test('scrolling up a little while a reply streams is not pulled back down', asyn
   expect(watch.finalTop - highest, 'the view was pulled back down after the reader scrolled up').toBeLessThanOrEqual(2);
   await stopStreaming();
 });
+
+test('the bottom arrow yields to a reader scrolling back into a streaming reply', async () => {
+  test.setTimeout(30000);
+  const { sessionId, generation, nextTurn } = await openSeededSession('Test Session jump and read');
+  await streamTurn(sessionId, generation, nextTurn('Long'));
+  const scroller = page.locator(SCROLLER);
+  const height = await scroller.evaluate(el => el.clientHeight);
+  await wheelAndWatch(-2 * height, 1, 200);
+  const button = page.locator('.agent-mode .rich-transcript-scroll-button');
+  await expect(button).toHaveCSS('pointer-events', 'auto');
+  await button.click();
+  await expect.poll(() => gap()).toBeLessThanOrEqual(1);
+
+  // A small change of direction inside the last 50px used to resume following.
+  const up = await wheelAndWatch(-36, 1, 150);
+  expect(up.finalGap).toBeGreaterThan(20);
+  const down = await wheelAndWatch(8, 1, 600);
+  expect(down.finalTop - up.finalTop).toBeGreaterThan(0);
+  expect(down.finalTop - up.finalTop).toBeLessThanOrEqual(10);
+  expect(down.finalGap).toBeGreaterThan(15);
+  await wheelAndWatch(2 * height, 1, 300);
+  await expect.poll(() => gap()).toBeLessThanOrEqual(1);
+  await stopStreaming();
+});

@@ -154,6 +154,78 @@ describe('RichTranscriptView scroll-to-bottom overlay', () => {
     };
   }
 
+  it('pins a measured height change before the next resize delivery only while following', async () => {
+    const { scroller, pins, scrollTo } = mountStreaming();
+    scrollTo(2700);
+    const content = scroller.firstElementChild as HTMLElement;
+    pins.length = 0;
+    content.style.pointerEvents = 'none';
+    await Promise.resolve();
+    expect(pins).toHaveLength(0);
+    // Virtua commits the new height during row measurement. The browser can
+    // paint before delivering another ResizeObserver callback for the list.
+    content.style.height = '3070px';
+    await Promise.resolve();
+    expect(pins).toEqual([vlistState.scrollSize]);
+
+    fireEvent.wheel(scroller, { deltaY: -40 });
+    pins.length = 0;
+    content.style.height = '3112px';
+    await Promise.resolve();
+    expect(pins).toHaveLength(0);
+  });
+
+  it('closes the gap when a row above the viewport shrinks, before the next resize delivery', async () => {
+    const { scroller, pins, scrollTo } = mountStreaming();
+    scrollTo(2700);
+    const content = scroller.firstElementChild as HTMLElement;
+    content.style.height = '3000px';
+    await Promise.resolve();
+    pins.length = 0;
+
+    // The browser clamps to the new bottom, then the list compensates for
+    // the collapsed row a second time. A later resize would hide the flash.
+    const height = 3000 - 372;
+    const bottom = height - vlistState.viewportSize;
+    Object.defineProperty(scroller, 'scrollHeight', { configurable: true, value: height });
+    vlistState.scrollOffset = bottom - 372;
+    content.style.height = height + 'px';
+    await Promise.resolve();
+    expect(pins).toEqual([height]);
+  });
+
+  it('jumps straight to the end without queuing another scroll behind the reader', () => {
+    const { container, scroller, pins, scrollTo, resize } = mountStreaming();
+    scrollTo(2700);
+    fireEvent.wheel(scroller, { deltaY: -900 });
+    scrollTo(1800);
+    fireEvent.click(container.querySelector('.rich-transcript-scroll-button')!);
+    expect(pins.at(-1)).toBe(vlistState.scrollSize);
+    // A smooth scrollToIndex can wait for measurements and fire after the wheel.
+    expect(vlistState.scrollToIndex).not.toHaveBeenCalled();
+    scrollTo(2700);
+    fireEvent.wheel(scroller, { deltaY: -120 });
+    scrollTo(2580);
+    pins.length = 0;
+    resize();
+    expect(pins).toHaveLength(0);
+  });
+
+  it('stays detached through small changes of direction until the reader reaches the end', () => {
+    const { scroller, pins, scrollTo, resize, stream } = mountStreaming();
+    scrollTo(2700);
+    fireEvent.wheel(scroller, { deltaY: -40 });
+    scrollTo(2660);
+    // A measurement correction or a small wheel reversal is still mid-reply.
+    scrollTo(2664);
+    stream();
+    resize();
+    expect(pins).toHaveLength(0);
+    scrollTo(2700);
+    stream();
+    expect(pins.at(-1)).toBe(vlistState.scrollSize);
+  });
+
   it('keeps a touch reader where they scrolled after native panning cancels the pointer', () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     try {
