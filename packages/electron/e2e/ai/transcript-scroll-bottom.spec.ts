@@ -257,3 +257,21 @@ test('the bottom arrow yields to a reader scrolling back into a streaming reply'
   await expect.poll(() => gap()).toBeLessThanOrEqual(1);
   await stopStreaming();
 });
+
+test('a jump to a distant search result yields to the arrow and wheel', async () => {
+  test.setTimeout(30000);
+  const { sessionId, generation, nextTurn } = await openSeededSession('Test Session search and read');
+  await streamTurn(sessionId, generation, nextTurn('Search'));
+  await page.evaluate(id => window.dispatchEvent(new CustomEvent('transcript:find', {
+    detail: { sessionId: id },
+  })), sessionId);
+  await page.locator('.agent-mode .transcript-search-input').fill('Question 3:');
+  const hit = page.locator(SCROLLER + ' .rich-transcript-message.user', { hasText: 'Question 3:' });
+  await expect(hit).toBeInViewport();
+  await page.locator('.agent-mode .rich-transcript-scroll-button').click();
+  await expect.poll(() => gap()).toBeLessThanOrEqual(1);
+  const up = await wheelAndWatch(-100, 1, 700);
+  expect(up.finalGap).toBeGreaterThan(70);
+  expect(up.finalTop - Math.min(...up.tops)).toBeLessThanOrEqual(2);
+  await stopStreaming();
+});

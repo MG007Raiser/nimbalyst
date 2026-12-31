@@ -5,6 +5,7 @@ import type { TranscriptViewMessage } from '../../../../ai/server/transcript/Tra
 import { RichTranscriptView } from '../RichTranscriptView';
 
 const vlistState = vi.hoisted(() => ({
+  cancel: vi.fn(),
   childCount: 0,
   onScroll: null as ((offset: number) => void) | null,
   scrollOffset: 0,
@@ -13,6 +14,9 @@ const vlistState = vi.hoisted(() => ({
   scrollToIndex: vi.fn(),
   scrollBy: vi.fn(),
 }));
+
+// Observe the navigation requests independently of the virtual row geometry.
+vi.mock('../useTranscriptNavigation', () => ({ useTranscriptNavigation: () => vlistState }));
 
 vi.mock('virtua', async () => {
   const ReactModule = await import('react');
@@ -572,6 +576,27 @@ describe('pending question navigation', () => {
     rowsMeasure(3500);
     flushFrames();
     expect(vlistState.scrollToIndex).not.toHaveBeenCalledWith(expect.any(Number), { align: 'start' });
+  });
+
+  it.each(['arrow', 'wheel'])('cancels a queued card reveal on return to the end by %s', input => {
+    const messages = [makeMessage(0, { text: 'Before' }), question(1), makeMessage(2, { text: 'After' })];
+    const { container, rerender } = render(view(messages));
+    flushFrames();
+    const { scroller } = instrumentScroller(container);
+    fireEvent.click(screen.getByLabelText('Jump to question'));
+    vlistState.scrollBy.mockClear();
+    if (input === 'arrow') fireEvent.click(container.querySelector('.rich-transcript-scroll-button')!);
+    else {
+      scroller.scrollTop = 1200;
+      fireEvent.wheel(scroller, { deltaY: 1500 });
+      scroller.scrollTop = 2700;
+    }
+    flushFrames();
+    rerender(view([...messages]));
+    flushFrames();
+    expect(vlistState.scrollBy).not.toHaveBeenCalled();
+    rowsMeasure(3500);
+    expect(distanceFromEnd()).toBe(0);
   });
 
   it('ignores superseded answers and non-question prompts', () => {

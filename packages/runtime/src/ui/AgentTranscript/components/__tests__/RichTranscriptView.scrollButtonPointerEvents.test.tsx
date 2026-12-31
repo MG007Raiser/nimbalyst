@@ -16,6 +16,7 @@ const vlistState = vi.hoisted(() => ({
   scrollSize: 3000,
   viewportSize: 300,
   scrollOffset: 0,
+  rowTop: 1200,
   scrollToIndex: vi.fn(),
 }));
 
@@ -34,7 +35,8 @@ vi.mock('virtua', async () => {
           scrollSize: vlistState.scrollSize,
           viewportSize: vlistState.viewportSize,
           findItemIndex: () => 0,
-          getItemOffset: () => 0,
+          getItemOffset: () => vlistState.rowTop,
+          getItemSize: () => 300,
           scrollToIndex: vlistState.scrollToIndex,
           scrollTo: vi.fn(),
         }));
@@ -48,6 +50,7 @@ describe('RichTranscriptView scroll-to-bottom overlay', () => {
   beforeEach(() => {
     vlistState.onScroll = null;
     vlistState.scrollOffset = 0;
+    vlistState.rowTop = 1200;
     vlistState.scrollToIndex.mockReset();
     vi.stubGlobal('CSS', { highlights: { delete: vi.fn(), set: vi.fn() } });
     vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
@@ -111,9 +114,8 @@ describe('RichTranscriptView scroll-to-bottom overlay', () => {
   // scrollTop write; `resize` delivers a row resize the way the browser does:
   // the component's observers first, then virtua re-aiming any scrollToIndex it
   // still has in flight (virtua 0.51.3 keeps re-aiming until 150ms pass without
-  // a resize, and only a newer imperative scroll supersedes it; a smooth one
-  // aims once and lets go).
-  function mountStreaming() {
+  // a resize). Model a pending smooth scroll by landing it at the next measurement.
+  function mountStreaming(withQuestion = false) {
     const observers: ResizeObserverCallback[] = [];
     vi.stubGlobal('ResizeObserver', class {
       constructor(callback: ResizeObserverCallback) { observers.push(callback); }
@@ -123,22 +125,31 @@ describe('RichTranscriptView scroll-to-bottom overlay', () => {
     });
     let inFlightJump: number | null = null;
     vlistState.scrollToIndex.mockImplementation((index: number, options?: { smooth?: boolean }) => {
-      inFlightJump = options?.smooth ? null : index;
+      inFlightJump = options?.smooth ? vlistState.scrollSize : index;
     });
     const message = {
       id: 1, sequence: 1, createdAt: new Date(1_784_648_445_000),
       type: 'assistant_message' as const, subagentId: null, text: 'First chunk',
     };
-    const ref = React.createRef<{ scrollToMessage: (index: number) => void }>();
+    const ref = React.createRef<{ scrollToMessage: (index: number, id?: string) => void }>();
     let text = message.text;
     const view = () => (
       <RichTranscriptView ref={ref as never} sessionId="stream-touch-nav" sessionStatus="running"
-        messages={[{ ...message, text }]} provider="claude-code" persistScrollState={false} />
+        messages={withQuestion ? [{ ...message, text }, {
+          id: 2, sequence: 2, createdAt: message.createdAt, type: 'tool_call', subagentId: null,
+          toolCall: {
+            toolName: 'AskUserQuestion', status: 'running', toolDisplayName: 'AskUserQuestion',
+            description: null, targetFilePath: null, mcpServer: null, mcpTool: null, progress: [],
+            providerToolCallId: 'bottom-card',
+            arguments: { questions: [{ header: 'Next', question: 'Continue?', options: [{ label: 'Yes', description: 'Continue' }] }] },
+          },
+        }] : [{ ...message, text }]} provider="claude-code" persistScrollState={false} />
     );
     const { container, rerender } = render(view());
     const scroller = container.querySelector<HTMLElement>('.rich-transcript-vlist')!;
     const pins: number[] = [];
     Object.defineProperty(scroller, 'scrollHeight', { configurable: true, get: () => vlistState.scrollSize });
+    Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: vlistState.viewportSize });
     Object.defineProperty(scroller, 'scrollTop', {
       configurable: true, get: () => vlistState.scrollOffset, set: (top: number) => { pins.push(top); },
     });
@@ -149,7 +160,10 @@ describe('RichTranscriptView scroll-to-bottom overlay', () => {
       stream: () => { text += ' more'; rerender(view()); },
       resize: () => act(() => {
         observers.forEach(callback => callback([], {} as ResizeObserver));
-        if (inFlightJump !== null) scroller.scrollTop = JUMP_TARGET_OFFSET;
+        if (inFlightJump === vlistState.scrollSize) {
+          scroller.scrollTop = inFlightJump;
+          inFlightJump = null;
+        } else if (inFlightJump !== null) scroller.scrollTop = JUMP_TARGET_OFFSET;
       }),
     };
   }
@@ -226,6 +240,117 @@ describe('RichTranscriptView scroll-to-bottom overlay', () => {
     expect(pins.at(-1)).toBe(vlistState.scrollSize);
   });
 
+  it('does not let a queued downward event override a newer upward wheel', () => {
+    const { scroller, pins, scrollTo, stream } = mountStreaming();
+    scrollTo(2600);
+    vlistState.scrollOffset = 2700;
+    fireEvent.wheel(scroller, { deltaY: -40 });
+    scrollTo(2700);
+    scrollTo(2660);
+    stream();
+    expect(pins).toHaveLength(0);
+  });
+
+  it.each(['wheel', 'End'])('resumes on %s at a clamped bottom without another scroll event', input => {
+    const { scroller, pins, scrollTo, stream } = mountStreaming();
+    scrollTo(2700);
+    fireEvent.wheel(scroller, { deltaY: -36 });
+    scrollTo(2664);
+    // The waiting row disappears, clamping the reader to the new bottom.
+    Object.defineProperty(scroller, 'scrollHeight', { value: 2960 });
+    scrollTo(2660);
+    if (input === 'wheel') fireEvent.wheel(scroller, { deltaY: 40 });
+    else fireEvent.keyDown(scroller, { key: input });
+    stream();
+    expect(pins.at(-1)).toBe(2960);
+  });
+
+  it('ignores a wheel that scrolls within a nested code block', () => {
+    const { scroller, pins, scrollTo, stream } = mountStreaming();
+    scrollTo(2700);
+    const pre = scroller.appendChild(document.createElement('pre'));
+    pre.style.overflowY = 'auto';
+    Object.defineProperty(pre, 'scrollHeight', { value: 500 });
+    Object.defineProperty(pre, 'clientHeight', { value: 100 });
+    pre.scrollTop = 200;
+    fireEvent.wheel(pre, { deltaY: -40 });
+    stream();
+    expect(pins.at(-1)).toBe(3000);
+  });
+
+  it.each(['link', 'question'])('keeps the card alignment for a downward %s jump clamped to the end', kind => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const { container, scroller, ref, scrollTo, stream } = mountStreaming(kind === 'question');
+      scrollTo(400);
+      fireEvent.wheel(scroller, { deltaY: -40 });
+      const card = container.querySelector<HTMLElement>('[data-transcript-tool-id="bottom-card"]')
+        ?? scroller.appendChild(document.createElement('div'));
+      card.dataset.transcriptToolId = 'bottom-card';
+      vi.spyOn(card, 'getBoundingClientRect').mockReturnValue({ top: -92 } as DOMRect);
+      vlistState.rowTop = 2900;
+      Object.defineProperty(scroller, 'scrollTop', {
+        configurable: true, get: () => vlistState.scrollOffset,
+        set: (top: number) => { vlistState.scrollOffset = Math.min(top, 2700); },
+      });
+      const frames = new Map<number, FrameRequestCallback>();
+      let next = 0;
+      vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => { frames.set(++next, cb); return next; });
+      vi.stubGlobal('cancelAnimationFrame', (id: number) => frames.delete(id));
+      if (kind === 'question') fireEvent.click(container.querySelector('.rich-transcript-question-button')!);
+      else act(() => ref.current!.scrollToMessage(0, 'bottom-card'));
+      expect(scroller.scrollTop).toBe(2700);
+      // Native scroll is delivered after the write, before the next frame.
+      scrollTo(scroller.scrollTop);
+      const flush = () => act(() => {
+        for (let i = 0; i < 8 && frames.size; i++) {
+          const callbacks = [...frames.values()];
+          frames.clear();
+          callbacks.forEach(cb => cb(0));
+        }
+      });
+      flush();
+      vi.advanceTimersByTime(110);
+      expect(scroller.scrollTop).toBe(2600);
+      if (kind === 'link') expect(card.classList.contains('highlight-message')).toBe(true);
+      stream();
+      flush();
+      expect(scroller.scrollTop).toBe(2600);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('cancels a queued row alignment when the reader takes over', () => {
+    const { scroller, pins, ref, scrollTo } = mountStreaming();
+    const frames = new Map<number, FrameRequestCallback>();
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
+      frames.set(1, callback);
+      return 1;
+    });
+    vi.stubGlobal('cancelAnimationFrame', (id: number) => frames.delete(id));
+    act(() => ref.current!.scrollToMessage(0));
+    expect(pins.at(-1)).toBe(1200);
+    expect(frames.size).toBe(1);
+    scrollTo(1200);
+    fireEvent.wheel(scroller, { deltaY: 80 });
+    scrollTo(1280);
+    expect(frames.size).toBe(0);
+  });
+
+  it('does not leave a delayed smooth jump after a message link and the bottom arrow', () => {
+    const { container, scroller, pins, ref, scrollTo, resize } = mountStreaming();
+    act(() => ref.current!.scrollToMessage(0));
+    scrollTo(1200);
+    fireEvent.click(container.querySelector('.rich-transcript-scroll-button')!);
+    scrollTo(2700);
+    fireEvent.wheel(scroller, { deltaY: -40 });
+    scrollTo(2660);
+    pins.length = 0;
+    resize();
+    expect(pins).toHaveLength(0);
+  });
+
   it('keeps a touch reader where they scrolled after native panning cancels the pointer', () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     try {
@@ -283,8 +408,7 @@ describe('RichTranscriptView scroll-to-bottom overlay', () => {
     const { container, pins, ref, scrollTo, stream, resize, JUMP_TARGET_OFFSET } = mountStreaming();
     scrollTo(2700);
 
-    // A jump (search hit, message link, permission prompt) is still re-aiming
-    // at its row while the reply streams.
+    // A message link positions the row before the next measurement.
     act(() => ref.current!.scrollToMessage(0));
     scrollTo(JUMP_TARGET_OFFSET);
     resize();

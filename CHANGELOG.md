@@ -20,6 +20,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Removed
 <!-- Removed features go here -->
 
+## [0.87.204] - 2026-12-31
+
+### Fixed
+- Scrolling by hand cancels unfinished jumps to questions and search results. Rapid wheel reversals keep your reading position, and scrolling down at the bottom resumes following even after the waiting indicator disappears.
+
 ## [0.87.203] - 2026-12-31
 
 ### Fixed

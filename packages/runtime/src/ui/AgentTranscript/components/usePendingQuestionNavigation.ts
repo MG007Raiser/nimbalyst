@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, type RefObject } from 'react';
 import type { VListHandle } from 'virtua';
+import type { useTranscriptNavigation } from './useTranscriptNavigation';
 import type { TranscriptViewMessage } from '../../../ai/server/types';
 import { partitionUnansweredQuestions } from '../../../ai/server/interactivePromptTools';
 import { isToolLikeMessage } from '../utils/messageTypeHelpers';
@@ -61,13 +62,13 @@ export function revealedQuestionsFor(sessionId: string): Set<string> {
   return revealed;
 }
 
-export function usePendingQuestionNavigation({ messages, sessionId, ready, vlistRef, scrollContainerRef, onNavigate }: {
+export function usePendingQuestionNavigation({ messages, sessionId, ready, vlistRef, scrollContainerRef, navigation }: {
   messages: TranscriptViewMessage[];
   sessionId: string;
   ready: boolean;
   vlistRef: RefObject<VListHandle | null>;
   scrollContainerRef: RefObject<HTMLDivElement | null>;
-  onNavigate: () => void;
+  navigation: ReturnType<typeof useTranscriptNavigation>;
 }) {
   const pendingQuestions = useMemo(() => findPendingQuestions(messages), [messages]);
   const frameRef = useRef<number | null>(null);
@@ -77,13 +78,22 @@ export function usePendingQuestionNavigation({ messages, sessionId, ready, vlist
   const cancelJump = useCallback(() => {
     if (frameRef.current !== null) cancelAnimationFrame(frameRef.current);
     frameRef.current = null;
-  }, []);
+    navigation.cancel();
+  }, [navigation]);
+
+  const dismissJump = useCallback(() => {
+    // Explicit manual navigation supersedes a pending reveal, including
+    // retries on subsequent snapshots of the same unanswered question.
+    const latest = latestRef.current;
+    const question = newestPendingQuestion(latest.pendingQuestions);
+    if (question) revealedQuestionsFor(latest.sessionId).add(question.id);
+    cancelJump();
+  }, [cancelJump]);
 
   const jumpToQuestion = useCallback((question: PendingQuestion) => {
     cancelJump();
     if (!vlistRef.current) return;
-    onNavigate();
-    vlistRef.current.scrollToIndex(question.rowIndex, { align: 'start' });
+    navigation.scrollToIndex(question.rowIndex, { align: 'start' });
     // VList must mount the row first. A row can contain many tools, so its top
     // alone is not enough: align the actual card within this scroll container.
     let attempts = 0;
@@ -99,9 +109,9 @@ export function usePendingQuestionNavigation({ messages, sessionId, ready, vlist
         // Shown once its card is aligned; a jump cancelled before this (pane hidden,
         // session switched) leaves the question to auto-jump again.
         revealedQuestionsFor(sessionId).add(target.id);
-        vlistRef.current.scrollBy(card.getBoundingClientRect().top - container.getBoundingClientRect().top - 8);
+        navigation.scrollBy(card.getBoundingClientRect().top - container.getBoundingClientRect().top - 8);
       } else if (++attempts < 6) {
-        vlistRef.current.scrollToIndex(target.rowIndex, { align: 'start' });
+        navigation.scrollToIndex(target.rowIndex, { align: 'start' });
         frameRef.current = requestAnimationFrame(revealCard);
       } else {
         // The card never mounted; stop so later output does not restart the jump.
@@ -109,7 +119,7 @@ export function usePendingQuestionNavigation({ messages, sessionId, ready, vlist
       }
     };
     frameRef.current = requestAnimationFrame(revealCard);
-  }, [cancelJump, scrollContainerRef, sessionId, vlistRef, onNavigate]);
+  }, [cancelJump, scrollContainerRef, sessionId, vlistRef, navigation]);
 
   useEffect(() => {
     if (!ready) {
@@ -136,5 +146,5 @@ export function usePendingQuestionNavigation({ messages, sessionId, ready, vlist
     return selectAutoJumpQuestion(current, revealedQuestionsFor(currentSessionId)) !== undefined;
   }, []);
 
-  return { pendingQuestions, jumpToNewestQuestion, hasQuestionToReveal };
+  return { pendingQuestions, jumpToNewestQuestion, hasQuestionToReveal, dismissJump };
 }
